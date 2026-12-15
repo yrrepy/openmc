@@ -166,6 +166,16 @@ class CoupledOperator(OpenMCOperator):
         material to volume of the cell they fill.
 
         .. versionadded:: 0.14.0
+    power_normalization_materials : iterable of openmc.Material or int, optional
+        Selected materials (or their IDs) that the power is normalized to. If
+        given, the ``power`` passed to the integrator is the power of the
+        selected materials only, and ``power_density`` is per gram of their
+        heavy metal (:attr:`heavy_metal`). With ``"fission-q"``, this power is
+        the fission power in the selected depletable materials. The reaction
+        rates of all burnable materials are scaled by the same factor.
+        Cannot be used with ``"source-rate"``.
+
+        .. versionadded:: 0.16.1
 
     Attributes
     ----------
@@ -187,7 +197,11 @@ class CoupledOperator(OpenMCOperator):
     burnable_mats : list of str
         All burnable material IDs
     heavy_metal : float
-        Initial heavy metal inventory [g]
+        Initial heavy metal inventory [g] of the power normalization
+        materials, or of all burnable materials if none are given
+    power_normalization_materials : set of str or None
+        IDs of the materials that the power is normalized to. ``None`` if the
+        power is normalized to all burnable materials.
     local_mats : list of str
         All burnable material IDs being managed by a single process
     prev_res : Results or None
@@ -208,7 +222,7 @@ class CoupledOperator(OpenMCOperator):
                  normalization_mode="fission-q", fission_q=None,
                  fission_yield_mode="constant", fission_yield_opts=None,
                  reaction_rate_mode="direct", reaction_rate_opts=None,
-                 reduce_chain_level=None):
+                 reduce_chain_level=None, power_normalization_materials=None):
 
         # check for old call to constructor
         if isinstance(model, openmc.Geometry):
@@ -230,6 +244,11 @@ class CoupledOperator(OpenMCOperator):
             if fission_q is not None:
                 warn("Fission Q dictionary will not be used")
                 fission_q = None
+        if (power_normalization_materials is not None
+                and normalization_mode == 'energy-deposition'):
+            raise ValueError(
+                'power_normalization_materials is not supported with '
+                'normalization_mode="energy-deposition" yet.')
         self.model = model
 
         # determine set of materials in the model
@@ -264,7 +283,8 @@ class CoupledOperator(OpenMCOperator):
             diff_volume_method=diff_volume_method,
             fission_q=fission_q,
             helper_kwargs=helper_kwargs,
-            reduce_chain_level=reduce_chain_level)
+            reduce_chain_level=reduce_chain_level,
+            power_normalization_materials=power_normalization_materials)
 
     def _differentiate_burnable_mats(self):
         """Assign distribmats for each burnable material"""

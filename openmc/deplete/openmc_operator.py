@@ -6,6 +6,8 @@ transport-independent transport operators.
 """
 
 from abc import abstractmethod
+from collections.abc import Iterable
+from numbers import Integral
 from warnings import warn
 
 import numpy as np
@@ -60,6 +62,16 @@ class OpenMCOperator(TransportOperator):
         material to volume of the cell they fill.
 
         .. versionadded:: 0.14.0
+    power_normalization_materials : iterable of openmc.Material or int, optional
+        Selected materials (or their IDs) that the power is normalized to. If
+        given, the ``power`` passed to the integrator is the power of the
+        selected materials only, and ``power_density`` is per gram of their
+        heavy metal (:attr:`heavy_metal`). With ``"fission-q"``, this power is
+        the fission power in the selected depletable materials. The reaction
+        rates of all burnable materials are scaled by the same factor.
+        Cannot be used with ``"source-rate"``.
+
+        .. versionadded:: 0.16.1
 
     Attributes
     ----------
@@ -84,7 +96,11 @@ class OpenMCOperator(TransportOperator):
     burnable_mats : list of str
         All burnable material IDs
     heavy_metal : float
-        Initial heavy metal inventory [g]
+        Initial heavy metal inventory [g] of the power normalization
+        materials, or of all burnable materials if none are given
+    power_normalization_materials : set of str or None
+        IDs of the materials that the power is normalized to. ``None`` if the
+        power is normalized to all burnable materials.
     local_mats : list of str
         All burnable material IDs being managed by a single process
     prev_res : Results or None
@@ -103,7 +119,8 @@ class OpenMCOperator(TransportOperator):
             diff_volume_method='divide equally',
             fission_q=None,
             helper_kwargs=None,
-            reduce_chain_level=None):
+            reduce_chain_level=None,
+            power_normalization_materials=None):
 
         # If chain file was not specified, try to get it from global config
         if chain_file is None:
@@ -136,6 +153,20 @@ class OpenMCOperator(TransportOperator):
                     init_nuclides.add(name)
 
             self.chain = self.chain.reduce(init_nuclides, reduce_chain_level)
+
+        check_type('power normalization materials',
+                   power_normalization_materials, Iterable,
+                   (openmc.Material, Integral), none_ok=True)
+        if power_normalization_materials is not None:
+            if helper_kwargs['normalization_mode'] == 'source-rate':
+                raise ValueError(
+                    'power_normalization_materials cannot be used with '
+                    'normalization_mode="source-rate".')
+            # Material IDs as str, as in burnable_mats
+            power_normalization_materials = {
+                str(m.id) if isinstance(m, openmc.Material) else str(m)
+                for m in power_normalization_materials}
+        self.power_normalization_materials = power_normalization_materials
 
         if diff_burnable_mats:
             self._differentiate_burnable_mats()
@@ -197,6 +228,7 @@ class OpenMCOperator(TransportOperator):
         burnable_mats = set()
         model_nuclides = set()
         volume = {}
+        norm_mats = self.power_normalization_materials
 
         self.heavy_metal = 0.0
 
@@ -221,12 +253,23 @@ class OpenMCOperator(TransportOperator):
                                f"with ID={mat.id} Name={mat.name}.")
                     raise RuntimeError(msg)
                 volume[str(mat.id)] = mat.volume
-                self.heavy_metal += mat.fissionable_mass
+                # Heavy metal of the power normalization materials only
+                if norm_mats is None or str(mat.id) in norm_mats:
+                    self.heavy_metal += mat.fissionable_mass
 
         # Make sure there are burnable materials
         if not burnable_mats:
             raise RuntimeError(
                 "No depletable materials were found in the model.")
+
+        # Power normalization materials must be burnable materials
+        if norm_mats is not None and (
+                not norm_mats
+                or not norm_mats <= {mat_id for mat_id, _ in burnable_mats}):
+            raise ValueError(
+                "power_normalization_materials must contain at least one "
+                "material, and each must be a depletable material in the "
+                "model.")
 
         # Sort the sets
         burnable_mats = sorted(burnable_mats, key=lambda x: int(x[0]))
@@ -489,6 +532,7 @@ class OpenMCOperator(TransportOperator):
         number = np.empty(rates.n_nuc)
 
         fission_ind = rates.index_rx.get("fission")
+        norm_mats = self.power_normalization_materials
 
         # Reset the cached material reaction rates tallies
         self._rate_helper.reset_tally_means()
@@ -513,9 +557,10 @@ class OpenMCOperator(TransportOperator):
             # Compute fission yields for this material
             fission_yields.append(self._yield_helper.weighted_yields(i))
 
-            # Accumulate energy from fission
+            # Accumulate energy from fission in power normalization materials
             volume_b_cm = 1e24 * self.number.get_mat_volume(mat)
-            if fission_ind is not None:
+            if fission_ind is not None and (
+                    norm_mats is None or mat in norm_mats):
                 atom_per_bcm = number / volume_b_cm
                 fission_rates = tally_rates[:, fission_ind] * atom_per_bcm
                 self._normalization_helper.update(fission_rates)

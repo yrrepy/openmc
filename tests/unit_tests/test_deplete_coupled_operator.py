@@ -5,7 +5,8 @@
 from pathlib import Path
 
 import pytest
-from openmc.deplete import CoupledOperator, Chain
+from openmc.data import JOULE_PER_EV
+from openmc.deplete import CoupledOperator, Chain, PredictorIntegrator
 import openmc
 import numpy as np
 
@@ -79,6 +80,15 @@ def model_with_volumes():
     return openmc.Model(geometry)
 
 
+@pytest.fixture()
+def pwr_model():
+    """PWR assembly with 264 fuel materials and a set of 8 of them"""
+    model = openmc.examples.pwr_assembly()
+    model.materials[0].volume = 264 * np.pi * 0.39218**2
+    model.differentiate_depletable_mats('divide equally')
+    return model, [m for m in model.materials if m.depletable][:8]
+
+
 def test_operator_init(model):
     """The test uses a temporary dummy chain. This file will be removed
     at the end of the test, and only contains a depletion_chain node."""
@@ -120,3 +130,71 @@ def test_diff_volume_method_divide_equally(model_with_volumes):
     assert all_cells[1].fill.volume == 51
     # mat2 is not depletable
     assert all_cells[2].fill.volume is None
+
+
+def test_power_normalization_materials_invalid(model):
+    fuel, clad, _ = model.materials
+
+    def op(mats, mode='fission-q'):
+        return CoupledOperator(model, CHAIN_PATH, normalization_mode=mode,
+                               power_normalization_materials=mats)
+
+    for mats in (fuel, [fuel, str(fuel.id)]):
+        with pytest.raises(TypeError, match='power normalization'):
+            op(mats)
+    # Empty, not depletable, not in the model
+    for mats in ([], [clad], [fuel.id, 9999]):
+        with pytest.raises(ValueError, match='power_normalization_materials'):
+            op(mats)
+    for mode in ('source-rate', 'energy-deposition'):
+        with pytest.raises(ValueError, match='power_normalization_materials'):
+            op([fuel], mode)
+
+    assert op([fuel]).power_normalization_materials == {str(fuel.id)}
+    assert op([fuel.id]).power_normalization_materials == {str(fuel.id)}
+
+
+def test_power_normalization_materials_heavy_metal(pwr_model):
+    model, norm_mats = pwr_model
+    op = CoupledOperator(model, CHAIN_PATH,
+                         power_normalization_materials=norm_mats)
+    mass = sum(m.fissionable_mass for m in norm_mats)
+    assert op.heavy_metal == pytest.approx(mass)
+
+    # power_density and MWd/kg use the heavy metal of the set
+    integrator = PredictorIntegrator(op, [1.0], power_density=40.0)
+    assert integrator.source_rates[0] == pytest.approx(40.0 * mass)
+    integrator = PredictorIntegrator(op, [1.0], power=1.0e4,
+                                     timestep_units='MWd/kg')
+    assert integrator.timesteps[0] == pytest.approx(
+        1.0e3 * mass / 1.0e4 * 86400)
+
+
+def test_power_normalization_materials_fission_q(run_in_tmpdir, pwr_model):
+    model, norm_mats = pwr_model
+    power = 1.0e4
+
+    # Solve A: all burnable materials, power P
+    op = CoupledOperator(model, CHAIN_PATH)
+    try:
+        rates_a = op(op.initial_condition(), power).rates
+        # Fission power of the set from the rates of A
+        q = {nuc.name: rx.Q for nuc in op.chain.nuclides
+             for rx in nuc.reactions if rx.type == 'fission'}
+        power_set = JOULE_PER_EV * sum(
+            rates_a.get(str(m.id), nuc, 'fission')
+            * op.number[str(m.id), nuc] * q[nuc]
+            for m in norm_mats for nuc in q if nuc in rates_a.index_nuc)
+    finally:
+        op.finalize()
+    # The set has about 4 % of the power
+    assert 0.0 < power_set < 0.1 * power
+
+    # Solve B: the set, power of the set
+    op = CoupledOperator(model, CHAIN_PATH,
+                         power_normalization_materials=norm_mats)
+    try:
+        rates_b = op(op.initial_condition(), power_set).rates
+    finally:
+        op.finalize()
+    assert rates_b == pytest.approx(rates_a, rel=1e-10, abs=0.0)
