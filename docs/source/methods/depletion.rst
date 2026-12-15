@@ -258,6 +258,13 @@ choose one of two methods for estimating the heating rate, including:
 The method for normalization can be chosen through the ``normalization_mode``
 argument to the :class:`openmc.deplete.CoupledOperator` class.
 
+By default, the heating rate is summed over all burnable materials (Q values
+method) or over all materials (``heating`` scores method). If the
+``power_normalization_materials`` argument is given, the heating rate is summed
+over the selected materials only, and the specified power is the power of the
+selected materials. The resulting normalization factor is applied to the
+reaction rates of all burnable materials.
+
 --------------
 Transfer Rates
 --------------

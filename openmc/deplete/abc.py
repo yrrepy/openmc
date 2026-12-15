@@ -541,15 +541,17 @@ class Integrator(ABC):
         iterable of float. Alternatively, units can be specified for each step
         by passing an iterable of (value, unit) tuples.
     power : float or iterable of float, optional
-        Power of the reactor in [W]. A single value indicates that the power is
-        constant over all timesteps. An iterable indicates potentially different
-        power levels for each timestep. For a 2D problem, the power can be given
-        in [W/cm] as long as the "volume" assigned to a depletion material is
-        actually an area in [cm^2]. Either ``power``, ``power_density``, or
-        ``source_rates`` must be specified.
+        Power of the reactor in [W], or of the selected materials if the
+        operator has ``power_normalization_materials``. A single value
+        indicates that the power is constant over all timesteps. An iterable
+        indicates potentially different power levels for each timestep. For a
+        2D problem, the power can be given in [W/cm] as long as the "volume"
+        assigned to a depletion material is actually an area in [cm^2]. Either
+        ``power``, ``power_density``, or ``source_rates`` must be specified.
     power_density : float or iterable of float, optional
-        Power density of the reactor in [W/gHM]. It is multiplied by initial
-        heavy metal inventory to get total power if ``power`` is not specified.
+        Power density in [W/gHM]. It is multiplied by the initial heavy metal
+        inventory of the operator to get the power if ``power`` is not
+        specified.
     source_rates : float or iterable of float, optional
         Source rate in [neutron/sec] or neutron flux in [neutron/s-cm^2] for
         each interval in :attr:`timesteps`
@@ -1217,15 +1219,17 @@ class SIIntegrator(Integrator):
         iterable of float. Alternatively, units can be specified for each step
         by passing an iterable of (value, unit) tuples.
     power : float or iterable of float, optional
-        Power of the reactor in [W]. A single value indicates that the power is
-        constant over all timesteps. An iterable indicates potentially different
-        power levels for each timestep. For a 2D problem, the power can be given
-        in [W/cm] as long as the "volume" assigned to a depletion material is
-        actually an area in [cm^2]. Either ``power``, ``power_density``, or
-        ``source_rates`` must be specified.
+        Power of the reactor in [W], or of the selected materials if the
+        operator has ``power_normalization_materials``. A single value
+        indicates that the power is constant over all timesteps. An iterable
+        indicates potentially different power levels for each timestep. For a
+        2D problem, the power can be given in [W/cm] as long as the "volume"
+        assigned to a depletion material is actually an area in [cm^2]. Either
+        ``power``, ``power_density``, or ``source_rates`` must be specified.
     power_density : float or iterable of float, optional
-        Power density of the reactor in [W/gHM]. It is multiplied by initial
-        heavy metal inventory to get total power if ``power`` is not specified.
+        Power density in [W/gHM]. It is multiplied by the initial heavy metal
+        inventory of the operator to get the power if ``power`` is not
+        specified.
     source_rates : float or iterable of float, optional
         Source rate in [neutron/sec] or neutron flux in [neutron/s-cm^2] for
         each interval in :attr:`timesteps`
