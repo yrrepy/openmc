@@ -198,3 +198,31 @@ def test_power_normalization_materials_fission_q(run_in_tmpdir, pwr_model):
     finally:
         op.finalize()
     assert rates_b == pytest.approx(rates_a, rel=1e-10, abs=0.0)
+
+
+def test_power_normalization_materials_diff_burnable_mats(model_with_volumes):
+    # mat1 fills two cells and gets two clones; mat2 keeps its ID
+    model = model_with_volumes
+    cell1, cell2, cell3 = model.geometry.get_all_cells().values()
+    mat1, mat2 = cell1.fill, cell3.fill
+    mat2.depletable = True
+    mat2.volume = 485.9
+    op = CoupledOperator(model, CHAIN_PATH, diff_burnable_mats=True,
+                         power_normalization_materials=[mat1, mat2])
+    assert op.power_normalization_materials == {
+        str(cell1.fill.id), str(cell2.fill.id), str(mat2.id)}
+
+    # An ID that is in no cell is still an error
+    with pytest.raises(ValueError, match='power_normalization_materials'):
+        CoupledOperator(model, CHAIN_PATH, diff_burnable_mats=True,
+                        power_normalization_materials=[cell1.fill, 9999])
+
+    # PWR assembly: the fuel has 264 instances in one cell
+    model = openmc.examples.pwr_assembly()
+    fuel = model.materials[0]
+    fuel.volume = 264 * np.pi * 0.39218**2
+    mass = fuel.fissionable_mass
+    op = CoupledOperator(model, CHAIN_PATH, diff_burnable_mats=True,
+                         power_normalization_materials=[fuel])
+    assert len(op.power_normalization_materials) == 264
+    assert op.heavy_metal == pytest.approx(mass)

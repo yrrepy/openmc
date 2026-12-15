@@ -289,9 +289,26 @@ class CoupledOperator(OpenMCOperator):
     def _differentiate_burnable_mats(self):
         """Assign distribmats for each burnable material"""
 
+        # Cells of the power normalization materials; only their fill changes
+        norm_mats = self.power_normalization_materials or set()
+        cells = [cell for cell in
+                 self.model.geometry.get_all_material_cells().values()
+                 if cell.fill_type == 'material'
+                 and str(cell.fill.id) in norm_mats]
+        originals = {str(cell.fill.id) for cell in cells}
+
         self.model.differentiate_depletable_mats(
             diff_volume_method=self.diff_volume_method
         )
+
+        # Replace the differentiated materials by their clones
+        if cells:
+            clones = set()
+            for cell in cells:
+                fill = (cell.fill if cell.fill_type == 'distribmat'
+                        else [cell.fill])
+                clones.update(str(mat.id) for mat in fill)
+            self.power_normalization_materials = norm_mats - originals | clones
 
     def _load_previous_results(self):
         """Load results from a previous depletion simulation"""
