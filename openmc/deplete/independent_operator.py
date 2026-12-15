@@ -74,6 +74,16 @@ class IndependentOperator(OpenMCOperator):
         :class:`openmc.deplete.helpers.FissionYieldHelper` object. Will be
         passed directly on to the helper. Passing a value of None will use the
         defaults for the associated helper.
+    power_normalization_materials : iterable of openmc.Material or int, optional
+        Selected materials (or their IDs) that the power is normalized to. If
+        given, the ``power`` passed to the integrator is the power of the
+        selected materials only, and ``power_density`` is per gram of their
+        heavy metal (:attr:`heavy_metal`). With ``"fission-q"``, this power is
+        the fission power in the selected depletable materials. The reaction
+        rates of all burnable materials are scaled by the same factor.
+        Cannot be used with ``"source-rate"``.
+
+        .. versionadded:: 0.16.1
 
     Attributes
     ----------
@@ -97,7 +107,11 @@ class IndependentOperator(OpenMCOperator):
     burnable_mats : list of str
         All burnable material IDs
     heavy_metal : float
-        Initial heavy metal inventory [g]
+        Initial heavy metal inventory [g] of the power normalization
+        materials, or of all burnable materials if none are given
+    power_normalization_materials : set of str or None
+        IDs of the materials that the power is normalized to. ``None`` if no
+        materials are given.
     local_mats : list of str
         All burnable material IDs being managed by a single process
     prev_res : Results or None
@@ -116,7 +130,8 @@ class IndependentOperator(OpenMCOperator):
                  fission_q=None,
                  prev_results=None,
                  reduce_chain_level=None,
-                 fission_yield_opts=None):
+                 fission_yield_opts=None,
+                 power_normalization_materials=None):
         # Validate micro-xs parameters
         check_type('materials', materials, Iterable, openmc.Material)
         check_type('micros', micros, Iterable, MicroXS)
@@ -152,7 +167,8 @@ class IndependentOperator(OpenMCOperator):
             prev_results=prev_results,
             fission_q=fission_q,
             helper_kwargs=helper_kwargs,
-            reduce_chain_level=reduce_chain_level)
+            reduce_chain_level=reduce_chain_level,
+            power_normalization_materials=power_normalization_materials)
 
     @classmethod
     def from_nuclides(cls, volume, nuclides,
