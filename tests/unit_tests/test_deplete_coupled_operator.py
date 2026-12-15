@@ -146,9 +146,8 @@ def test_power_normalization_materials_invalid(model):
     for mats in ([], [clad], [fuel.id, 9999]):
         with pytest.raises(ValueError, match='power_normalization_materials'):
             op(mats)
-    for mode in ('source-rate', 'energy-deposition'):
-        with pytest.raises(ValueError, match='power_normalization_materials'):
-            op([fuel], mode)
+    with pytest.raises(ValueError, match='power_normalization_materials'):
+        op([fuel], 'source-rate')
 
     assert op([fuel]).power_normalization_materials == {str(fuel.id)}
     assert op([fuel.id]).power_normalization_materials == {str(fuel.id)}
@@ -226,3 +225,34 @@ def test_power_normalization_materials_diff_burnable_mats(model_with_volumes):
                          power_normalization_materials=[fuel])
     assert len(op.power_normalization_materials) == 264
     assert op.heavy_metal == pytest.approx(mass)
+
+
+def test_power_normalization_materials_energy_deposition(run_in_tmpdir,
+                                                         pwr_model):
+    model, norm_mats = pwr_model
+    # NNDC data have no MT901, so heating-local would give zero energy
+    model.settings.photon_transport = True
+    # Energy deposited in the set; U235 fission in all materials
+    heating = openmc.Tally()
+    heating.filters = [openmc.MaterialFilter(norm_mats)]
+    heating.scores = ['heating']
+    fission = openmc.Tally()
+    fission.nuclides = ['U235']
+    fission.scores = ['fission']
+    model.tallies = [heating, fission]
+    power = 1.0e4
+
+    op = CoupledOperator(model, CHAIN_PATH,
+                         normalization_mode='energy-deposition',
+                         power_normalization_materials=norm_mats)
+    try:
+        rates = op(op.initial_condition(), power).rates
+        energy_set = openmc.lib.tallies[heating.id].mean.sum()
+        reactions = openmc.lib.tallies[fission.id].mean.sum()
+        fission_rate = sum(
+            rates.get(mat, 'U235', 'fission') * op.number[mat, 'U235']
+            for mat in op.burnable_mats)
+    finally:
+        op.finalize()
+    assert fission_rate == pytest.approx(
+        reactions * power / (energy_set * JOULE_PER_EV), rel=1e-10)

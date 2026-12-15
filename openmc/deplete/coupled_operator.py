@@ -171,9 +171,10 @@ class CoupledOperator(OpenMCOperator):
         given, the ``power`` passed to the integrator is the power of the
         selected materials only, and ``power_density`` is per gram of their
         heavy metal (:attr:`heavy_metal`). With ``"fission-q"``, this power is
-        the fission power in the selected depletable materials. The reaction
-        rates of all burnable materials are scaled by the same factor.
-        Cannot be used with ``"source-rate"``.
+        the fission power in the selected depletable materials. With
+        ``"energy-deposition"``, it is the heating rate in them. The reaction
+        rates of all burnable materials are scaled by the same factor. Cannot
+        be used with ``"source-rate"``.
 
         .. versionadded:: 0.16.1
 
@@ -200,8 +201,8 @@ class CoupledOperator(OpenMCOperator):
         Initial heavy metal inventory [g] of the power normalization
         materials, or of all burnable materials if none are given
     power_normalization_materials : set of str or None
-        IDs of the materials that the power is normalized to. ``None`` if the
-        power is normalized to all burnable materials.
+        IDs of the materials that the power is normalized to (the clones, if
+        ``diff_burnable_mats`` is True). ``None`` if no materials are given.
     local_mats : list of str
         All burnable material IDs being managed by a single process
     prev_res : Results or None
@@ -244,11 +245,6 @@ class CoupledOperator(OpenMCOperator):
             if fission_q is not None:
                 warn("Fission Q dictionary will not be used")
                 fission_q = None
-        if (power_normalization_materials is not None
-                and normalization_mode == 'energy-deposition'):
-            raise ValueError(
-                'power_normalization_materials is not supported with '
-                'normalization_mode="energy-deposition" yet.')
         self.model = model
 
         # determine set of materials in the model
@@ -382,7 +378,8 @@ class CoupledOperator(OpenMCOperator):
             self._normalization_helper = ChainFissionHelper()
         elif normalization_mode == "energy-deposition":
             score = "heating" if self.model.settings.photon_transport else "heating-local"
-            self._normalization_helper = EnergyScoreHelper(score)
+            self._normalization_helper = EnergyScoreHelper(
+                score, self.power_normalization_materials)
         else:
             self._normalization_helper = SourceRateHelper()
 

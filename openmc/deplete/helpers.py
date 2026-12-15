@@ -499,6 +499,11 @@ class EnergyScoreHelper(EnergyNormalizationHelper):
     score : string
         Valid score to use when obtaining system energy from OpenMC.
         Defaults to "heating-local"
+    materials : set of str, optional
+        IDs of the materials whose energy is tallied. Defaults to the
+        whole system.
+
+        .. versionadded:: 0.16.1
 
     Attributes
     ----------
@@ -506,32 +511,41 @@ class EnergyScoreHelper(EnergyNormalizationHelper):
         List of nuclides with reaction rates. Not needed, but provided
         for a consistent API across other :class:`NormalizationHelper`
     energy : float
-        System energy [eV] computed from the tally. Will be zero for
-        all MPI processes that are not the "master" process to avoid
-        artificially increasing the tallied energy.
+        Energy [eV] of the system, or of :attr:`materials` if given,
+        computed from the tally. Will be zero for all MPI processes that
+        are not the "master" process to avoid artificially increasing the
+        tallied energy.
     score : str
-        Score used to obtain system energy
+        Score used to obtain the energy
+    materials : set of str or None
+        IDs of the materials whose energy is tallied. ``None`` for the
+        whole system.
 
     """
 
-    def __init__(self, score="heating-local"):
+    def __init__(self, score="heating-local", materials=None):
         super().__init__()
         self.score = score
+        self.materials = materials
         self._tally = None
 
     def prepare(self, *args, **kwargs):
-        """Create a tally for system energy production
+        """Create a tally for energy production
 
         Input arguments are not used, as the only information needed
-        is :attr:`score`
+        is :attr:`score` and :attr:`materials`
 
         """
         self._tally = Tally()
         self._tally.writable = False
         self._tally.scores = [self.score]
+        if self.materials is not None:
+            self._tally.filters = [MaterialFilter(
+                [openmc.lib.materials[int(i)]
+                 for i in sorted(self.materials, key=int)])]
 
     def reset(self):
-        """Obtain system energy from tally
+        """Obtain energy from tally
 
         Only the master process, ``comm.rank == 0`` will
         have a non-zero :attr:`energy` taken from the tally.
@@ -540,7 +554,8 @@ class EnergyScoreHelper(EnergyNormalizationHelper):
         """
         super().reset()
         if comm.rank == 0:
-            self._energy = self._tally.mean[0, 0]
+            # Sum over the material filter bins, if any
+            self._energy = self._tally.mean[:, 0].sum()
 
 
 class SourceRateHelper(NormalizationHelper):
