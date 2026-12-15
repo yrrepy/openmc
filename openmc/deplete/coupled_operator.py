@@ -172,9 +172,10 @@ class CoupledOperator(OpenMCOperator):
         selected materials only, and ``power_density`` is per gram of their
         heavy metal (:attr:`heavy_metal`). With ``"fission-q"``, this power is
         the fission power in the selected depletable materials. With
-        ``"energy-deposition"``, it is the heating rate in them. The reaction
-        rates of all burnable materials are scaled by the same factor. Cannot
-        be used with ``"source-rate"``.
+        ``"energy-deposition"``, it is the heating rate in them, and materials
+        that are not depletable can also be selected. The reaction rates of all
+        burnable materials are scaled by the same factor. Cannot be used with
+        ``"source-rate"``.
 
         .. versionadded:: 0.16.1
 
@@ -198,8 +199,8 @@ class CoupledOperator(OpenMCOperator):
     burnable_mats : list of str
         All burnable material IDs
     heavy_metal : float
-        Initial heavy metal inventory [g] of the power normalization
-        materials, or of all burnable materials if none are given
+        Initial heavy metal inventory [g] of the depletable power
+        normalization materials, or of all burnable materials if none are given
     power_normalization_materials : set of str or None
         IDs of the materials that the power is normalized to (the clones, if
         ``diff_burnable_mats`` is True). ``None`` if no materials are given.

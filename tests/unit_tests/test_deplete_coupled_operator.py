@@ -146,6 +146,10 @@ def test_power_normalization_materials_invalid(model):
     for mats in ([], [clad], [fuel.id, 9999]):
         with pytest.raises(ValueError, match='power_normalization_materials'):
             op(mats)
+    # With energy-deposition, only the depletable condition does not apply
+    for mats in ([], [fuel.id, 9999]):
+        with pytest.raises(ValueError, match='power_normalization_materials'):
+            op(mats, 'energy-deposition')
     with pytest.raises(ValueError, match='power_normalization_materials'):
         op([fuel], 'source-rate')
 
@@ -216,20 +220,25 @@ def test_power_normalization_materials_diff_burnable_mats(model_with_volumes):
         CoupledOperator(model, CHAIN_PATH, diff_burnable_mats=True,
                         power_normalization_materials=[cell1.fill, 9999])
 
-    # PWR assembly: the fuel has 264 instances in one cell
+    # PWR assembly: the fuel has 264 instances in one cell. The cladding and
+    # water are not depletable and keep their IDs.
     model = openmc.examples.pwr_assembly()
-    fuel = model.materials[0]
+    fuel, clad, water = model.materials
     fuel.volume = 264 * np.pi * 0.39218**2
     mass = fuel.fissionable_mass
     op = CoupledOperator(model, CHAIN_PATH, diff_burnable_mats=True,
-                         power_normalization_materials=[fuel])
-    assert len(op.power_normalization_materials) == 264
+                         normalization_mode='energy-deposition',
+                         power_normalization_materials=[fuel, clad, water])
+    assert len(op.power_normalization_materials) == 266
+    assert {str(clad.id), str(water.id)} < op.power_normalization_materials
     assert op.heavy_metal == pytest.approx(mass)
 
 
 def test_power_normalization_materials_energy_deposition(run_in_tmpdir,
                                                          pwr_model):
     model, norm_mats = pwr_model
+    # Cladding and water are not depletable, but their heating is counted
+    norm_mats = norm_mats + [m for m in model.materials if not m.depletable]
     # NNDC data have no MT901, so heating-local would give zero energy
     model.settings.photon_transport = True
     # Energy deposited in the set; U235 fission in all materials

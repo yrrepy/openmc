@@ -172,31 +172,38 @@ the power applies to::
     integrator = openmc.deplete.CECMIntegrator(op, timesteps,
         power_density=sample_power_density, timestep_units='d')
 
-The argument accepts :class:`openmc.Material` objects or material IDs. Each one
-must be a depletable material of the model. The reaction rates of all burnable
-materials are scaled by the same factor, so that the power of the selected
-materials is equal to the given power. The power of the other materials follows
-from the transport solution.
+The argument accepts :class:`openmc.Material` objects or material IDs. With
+``"fission-q"``, each one must be a depletable material of the model. With
+``"energy-deposition"``, materials that are not depletable, such as cladding and
+coolant, can also be selected. The reaction rates of all burnable materials are
+scaled by the same factor, so that the power of the selected materials is equal
+to the given power. The power of the other materials follows from the transport
+solution.
 
 Further Notes:
 
 - The selection is by material ID. Every material in
   ``power_normalization_materials`` must be distinct: it must fill only the
   regions that the power applies to, and it must not be shared with any other
-  region.
+  region, e.g., for a selected depletable fuel rod whose non-depleted coolant
+  is also selected, the coolant must have its own distinct water material and
+  all other water in the model must have a separate material (ID), so that
+  the latter water is not included in the normalization.
 - With ``"fission-q"``, the argument corresponds to the ``POWER SET`` option of
   VESTA and, for one material, to the material argument of ``set power`` in
   Serpent 2.
 - The equivalent selection argument in SCALE/TRITON is the power basis
   materials, whose power also includes the energy from neutron capture in them.
 - The heavy metal mass that is used for ``power_density`` and for timesteps in
-  ``MWd/kg`` is the heavy metal mass of the selected materials.
+  ``MWd/kg`` is the heavy metal mass of the selected depletable materials.
 - The selected materials must produce power. For ``power_density`` and for
   timesteps in ``MWd/kg``, they must also contain heavy metal.
 - With ``diff_burnable_mats=True``, a selected material includes all of its
   instances. To select single instances, first differentiate the materials with
   :meth:`openmc.model.Model.differentiate_depletable_mats`, then pass the
-  resulting materials.
+  resulting materials. This method does not differentiate cladding and coolant,
+  because they are not depletable. If you select them, give the rod its own
+  cladding and coolant materials when you build the model.
 - When a calculation is restarted with ``prev_results``, pass the same
   materials again. OpenMC does not check that the selection is the same.
 

@@ -68,9 +68,10 @@ class OpenMCOperator(TransportOperator):
         selected materials only, and ``power_density`` is per gram of their
         heavy metal (:attr:`heavy_metal`). With ``"fission-q"``, this power is
         the fission power in the selected depletable materials. With
-        ``"energy-deposition"``, it is the heating rate in them. The reaction
-        rates of all burnable materials are scaled by the same factor. Cannot
-        be used with ``"source-rate"``.
+        ``"energy-deposition"``, it is the heating rate in them, and materials
+        that are not depletable can also be selected. The reaction rates of all
+        burnable materials are scaled by the same factor. Cannot be used with
+        ``"source-rate"``.
 
         .. versionadded:: 0.16.1
 
@@ -97,8 +98,8 @@ class OpenMCOperator(TransportOperator):
     burnable_mats : list of str
         All burnable material IDs
     heavy_metal : float
-        Initial heavy metal inventory [g] of the power normalization
-        materials, or of all burnable materials if none are given
+        Initial heavy metal inventory [g] of the depletable power
+        normalization materials, or of all burnable materials if none are given
     power_normalization_materials : set of str or None
         IDs of the materials that the power is normalized to (the clones, if
         ``diff_burnable_mats`` is True). ``None`` if no materials are given.
@@ -190,6 +191,18 @@ class OpenMCOperator(TransportOperator):
         self.burnable_mats, volumes, all_nuclides = self._get_burnable_mats()
         self.local_mats = _distribute(self.burnable_mats)
 
+        # With energy-deposition, any material in the model can be selected
+        norm_mats = self.power_normalization_materials
+        if norm_mats is not None:
+            if helper_kwargs['normalization_mode'] == 'energy-deposition':
+                valid, kind = {str(m.id) for m in self.materials}, 'material'
+            else:
+                valid, kind = set(self.burnable_mats), 'depletable material'
+            if not norm_mats or not norm_mats <= valid:
+                raise ValueError(
+                    'power_normalization_materials must contain at least one '
+                    f'material, and each must be a {kind} in the model.')
+
         self._mat_index_map = {
             lm: self.burnable_mats.index(lm) for lm in self.local_mats}
 
@@ -262,15 +275,6 @@ class OpenMCOperator(TransportOperator):
         if not burnable_mats:
             raise RuntimeError(
                 "No depletable materials were found in the model.")
-
-        # Power normalization materials must be burnable materials
-        if norm_mats is not None and (
-                not norm_mats
-                or not norm_mats <= {mat_id for mat_id, _ in burnable_mats}):
-            raise ValueError(
-                "power_normalization_materials must contain at least one "
-                "material, and each must be a depletable material in the "
-                "model.")
 
         # Sort the sets
         burnable_mats = sorted(burnable_mats, key=lambda x: int(x[0]))
