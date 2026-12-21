@@ -5,8 +5,11 @@ import pytest
 import openmc.deplete
 
 
-def create_chain_with_siblings():
+def create_chain_with_siblings(pendf_lfs=0, rx_type='(n,gamma)'):
     """Create a test chain with isomeric siblings for testing expansion.
+
+    The siblings are kept together only for a chain with branching data. The
+    ``pendf_lfs`` of the Ag108 reaction marks this one as a PENDF chain.
 
     Chain structure designed to test sibling expansion:
 
@@ -21,7 +24,8 @@ def create_chain_with_siblings():
 
     # Parent - only produces ground state
     ag108 = openmc.deplete.Nuclide('Ag108')
-    ag108.add_reaction('(n,gamma)', 'Ag109', Q=5e6, branching_ratio=1.0)
+    ag108.add_reaction(rx_type, 'Ag109', Q=5e6, branching_ratio=1.0,
+                       pendf_lfs=pendf_lfs)
     chain.add_nuclide(ag108)
 
     # Ground state (directly reachable from Ag108)
@@ -44,7 +48,8 @@ def create_complex_sibling_chain():
 
     # Family 1: Ag109 -> Ag110/Ag110_m1
     ag109 = openmc.deplete.Nuclide('Ag109')
-    ag109.add_reaction('(n,gamma)', 'Ag110', Q=6.8e6, branching_ratio=1.0)
+    ag109.add_reaction('(n,gamma)', 'Ag110', Q=6.8e6, branching_ratio=1.0,
+                       pendf_lfs=0)
     chain.add_nuclide(ag109)
 
     ag110 = openmc.deplete.Nuclide('Ag110')
@@ -90,8 +95,22 @@ def test_reduce_siblings_policy_true():
     assert nuclide_names == {'Ag108', 'Ag109', 'Ag109_m1'}
 
 
+@pytest.mark.parametrize("pendf_lfs, rx_type, kept", [
+    (0, '(n,gamma)', True),         # pendf_lfs only
+    (None, '(n,gamma)_m1', True),   # _m<n> reaction type only (chains without LFS)
+    (None, '(n,gamma)', False),     # plain chain
+])
+def test_reduce_siblings_need_branching_data(pendf_lfs, rx_type, kept):
+    """Either PENDF mark turns the sibling rule on; a plain chain has none."""
+    chain = create_chain_with_siblings(pendf_lfs, rx_type)
+
+    reduced = chain.reduce(['Ag108'], level=1)
+
+    assert ('Ag109_m1' in reduced) == kept
+
+
 def test_reduce_siblings_true_no_branching():
-    """policy=True includes siblings for any chain with metastable states."""
+    """policy=True is a no-op for a chain without branching data (as upstream)."""
     chain = openmc.deplete.Chain()
 
     cd111 = openmc.deplete.Nuclide('Cd111')
@@ -108,7 +127,7 @@ def test_reduce_siblings_true_no_branching():
     reduced = chain.reduce(['Cd111'], level=1, keep_isomeric_siblings=True)
 
     nuclide_names = {n.name for n in reduced.nuclides}
-    assert nuclide_names == {'Cd111', 'Cd112', 'Cd112_m1'}
+    assert nuclide_names == {'Cd111', 'Cd112'}
 
 
 def test_reduce_siblings_invalid_type():
@@ -148,7 +167,7 @@ def test_reduce_after_add_nuclide_respects_new_sibling():
     """A sibling added between reductions is honored (no stale family cache)."""
     chain = create_chain_with_siblings()
 
-    # First reduce builds the per-call isomeric family mapping.
+    # First reduce builds the isomeric family mapping.
     chain.reduce(['Ag108'], level=1, keep_isomeric_siblings=True)
 
     # Add a new metastable sibling of Ag109 after the first reduce.
@@ -161,5 +180,3 @@ def test_reduce_after_add_nuclide_respects_new_sibling():
 
     nuclide_names = {n.name for n in reduced.nuclides}
     assert nuclide_names == {'Ag108', 'Ag109', 'Ag109_m1', 'Ag109_m2'}
-    # The family mapping must not persist on the chain between reductions.
-    assert not hasattr(chain, '_isomeric_families')

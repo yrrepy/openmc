@@ -170,8 +170,9 @@ can hold both this and the folded element.
    :class:`~openmc.deplete.CoupledOperator` and
    :class:`~openmc.deplete.IndependentOperator` only takes effect when a chain
    contains this metadata. For chains without any ``<isomeric_branching>`` or
-   ``<isomeric_yields>`` elements the flag is a no-op and chain reduction
-   matches the upstream behavior.
+   ``<isomeric_yields>`` element, any ``pendf_lfs`` attribute, and any
+   reaction type with an ``_m<n>`` suffix, the flag is a no-op and chain
+   reduction matches the upstream behavior.
 
 .. _io_chain_isomeric_yields:
 

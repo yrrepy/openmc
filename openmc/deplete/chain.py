@@ -22,7 +22,7 @@ from openmc.checkvalue import check_type, check_length, check_greater_than, Path
 from .._sparse_compat import csc_array, dok_array
 from openmc.data import gnds_name, zam
 from openmc.exceptions import DataError
-from .nuclide import FissionYieldDistribution, Nuclide
+from .nuclide import FissionYieldDistribution, Nuclide, _ISOMER_SUFFIX
 from .._xml import get_text
 import openmc.data
 
@@ -1408,6 +1408,11 @@ class Chain:
             for nuc_name in family_list:
                 self._isomeric_families[nuc_name] = family_list
 
+    def _has_pendf_branching(self):
+        """Whether any reaction is a PENDF pathway: a ``pendf_lfs`` or an ``_m<n>`` type."""
+        return any(rx.pendf_lfs is not None or _ISOMER_SUFFIX.search(rx.type)
+                   for nuc in self.nuclides for rx in nuc.reactions)
+
     def _expand_with_isomeric_siblings(self, isotope_set):
         """Expand isotope set to include isomeric siblings and branching targets.
 
@@ -1506,7 +1511,9 @@ class Chain:
             explored
         keep_isomeric_siblings : bool, optional
             Whether to keep all isomeric state siblings together. Only takes
-            effect for chains that carry isomeric-branching metadata; for a
+            effect for chains that carry isomeric-branching data, in the
+            GENDF form (branching targets on the chain) or the PENDF form (a
+            reaction with a ``pendf_lfs`` or an ``_m<n>`` type); for a
             vanilla/official chain without it this flag is a no-op and
             ``reduce()`` matches the upstream (sibling-independent) result.
 
@@ -1563,9 +1570,11 @@ class Chain:
             )
 
         # Sibling expansion only matters for chains that actually carry
-        # isomeric-branching metadata; gating on it keeps reduce() byte-identical
-        # to upstream for vanilla/official chains (no spurious 10-30% growth).
-        has_iso_metadata = self.isomeric_branching_targets is not None
+        # isomeric-branching data, in the GENDF or the PENDF form; gating on it
+        # keeps reduce() byte-identical to upstream for vanilla/official chains
+        # (no spurious 10-30% growth).
+        has_iso_metadata = (self.isomeric_branching_targets is not None
+                            or self._has_pendf_branching())
         expand_siblings = keep_isomeric_siblings and has_iso_metadata
 
         # First pass: Follow reactions, including isomeric branching targets
@@ -1573,8 +1582,10 @@ class Chain:
         all_isotopes = self._follow(set(initial_isotopes), level,
                                    include_isomeric_targets=expand_siblings)
 
-        # Expand to include isomeric siblings if requested
+        # Expand to include isomeric siblings if requested. The families are
+        # built again so that a nuclide added since the last call is seen.
         if expand_siblings:
+            self._build_isomeric_families_cache()
             self._expand_with_isomeric_siblings(all_isotopes)
 
         # Avoid re-sorting for fission yields
