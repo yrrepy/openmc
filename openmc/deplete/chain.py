@@ -1875,6 +1875,57 @@ def _get_chain(
     return _CHAIN_CACHE[key]
 
 
+def _check_chain_for_gendf_library(chain):
+    """Stop when a chain in the PENDF form is used with a GENDF library.
+
+    A GENDF library applies isomeric branching to one reaction through the
+    branching targets of the chain. It has no data for the separate ``_m<n>``
+    reactions of a chain in the PENDF form.
+
+    Parameters
+    ----------
+    chain : openmc.deplete.Chain
+        Depletion chain that a GENDF library is used with.
+
+    """
+    for rx in chain.reactions:
+        if _ISOMER_SUFFIX.search(rx):
+            raise ValueError(
+                "Wrong chain/library pair: the depletion chain is in the PENDF "
+                f"form (it has reaction types such as '{rx}'), but a GENDF "
+                "library is in use. Use this chain with a PENDF library, or "
+                "use the GENDF library with a chain in the GENDF form "
+                "(tools/add_gendf_isomeric_branching_to_chain.py).")
+
+
+def _check_chain_for_pendf_library(chain):
+    """Stop when a chain in the GENDF form is used with a PENDF library.
+
+    A PENDF library gives one cross section for each ``_m<n>`` reaction of the
+    chain. The branching targets of a chain in the GENDF form are applied only
+    with a GENDF library, so the isomeric branching would be lost.
+
+    Parameters
+    ----------
+    chain : openmc.deplete.Chain
+        Depletion chain that a PENDF library is used with.
+
+    """
+    targets = chain.isomeric_branching_targets
+    if targets:
+        nuc, reactions = next(iter(targets.items()))
+        rx = next(iter(reactions))
+        raise ValueError(
+            "Wrong chain/library pair: the depletion chain is in the GENDF "
+            f"form (isomeric branching targets on {len(targets)} nuclide(s), "
+            f"e.g. {nuc} {rx} -> {' '.join(reactions[rx])}, read from "
+            "<isomeric_branching> elements without a pendf_lfs list or from "
+            "<isomeric_yields>), but a PENDF library is in use. Use this "
+            "chain with a GENDF library, or use the PENDF library with a "
+            "chain in the PENDF form "
+            "(tools/add_pendf_isomeric_branching_to_chain.py).")
+
+
 def _invalidate_chain_cache(chain):
     """Invalidate the cache for a specific Chain (when it is modified)."""
     chain._decay_matrix = None

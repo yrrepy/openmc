@@ -743,6 +743,28 @@ def test_operator_mode_library_cross_check(model, monkeypatch):
     assert op._pendf_library is library
 
 
+def test_operator_pendf_flux_rejects_gendf_pair(model):
+    """'pendf-flux' goes with a chain in the PENDF form only: a chain with
+    GENDF branching targets stops, and so does a GENDF library."""
+    chain = Chain.from_xml(CHAIN_PATH)
+    chain.isomeric_branching_targets = {
+        'U235': {'(n,gamma)': ['U236', 'U236_m1']}}
+    with pytest.raises(ValueError, match='Wrong chain/library pair'):
+        openmc.deplete.CoupledOperator(
+            model, chain,
+            reaction_rate_mode='pendf-flux',
+            pendf_library=_basic_fake(),
+            reaction_rate_opts={'energies': EDGES})
+
+    with pytest.raises(ValueError, match='gendf_library cannot be used'):
+        openmc.deplete.CoupledOperator(
+            model, _folded_chain(),
+            reaction_rate_mode='pendf-flux',
+            pendf_library=_basic_fake(),
+            gendf_library=mock.Mock(),
+            reaction_rate_opts={'energies': EDGES})
+
+
 # ---------------------------------------------------------------------------
 # 14. A grouped library brings its own group structure
 # ---------------------------------------------------------------------------

@@ -123,8 +123,10 @@ element has two forms, and its LFS attribute selects how it is read:
   entry keeps the reaction type; a metastable entry gets the suffix of its
   target, e.g. ``(n,gamma)_m1`` for ``In116_m1``.
 
-A chain is used with the library of its form. On export each element is written
-back in the form that was read. The element has the following attributes:
+A chain is used with the library of its form: a GENDF library with a chain in
+the PENDF form, or a PENDF library with a chain in the GENDF form, stops with an
+error. On export each element is written back in the form that was read. The
+element has the following attributes:
 
   :targets:
     Space-separated list of product nuclides, ground state first (e.g.

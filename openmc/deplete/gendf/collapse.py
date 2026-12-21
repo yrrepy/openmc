@@ -26,7 +26,7 @@ from openmc.data import REACTION_MT
 import openmc
 import openmc.lib
 from openmc.mpi import comm
-from ..chain import Chain, _get_chain
+from ..chain import Chain, _check_chain_for_gendf_library, _get_chain
 from .. import microxs as _microxs
 from ..microxs import (DomainTypes, Flux, MicroXS, _collapse_gendf_streaming,
                        _normalize_flux_batch)
@@ -241,6 +241,7 @@ def get_gendfxs_and_flux(
 
     # Determine what reactions and nuclides are available
     chain = _get_chain(chain_file)
+    _check_chain_for_gendf_library(chain)
     if reactions is None:
         reactions = chain.reactions
 
@@ -510,6 +511,7 @@ def _from_multigroup_flux_with_gendf(
         raise ValueError(f'Multigroup flux 0 must have length {n_groups}')
 
     chain = _get_chain(chain_file)
+    _check_chain_for_gendf_library(chain)
     # get available GENDF nuclides
     available_nuclides = gendf_library.available_nuclides_set()
 

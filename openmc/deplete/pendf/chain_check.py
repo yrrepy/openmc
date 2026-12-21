@@ -26,7 +26,7 @@ import numpy as np
 from openmc.checkvalue import PathLike
 from openmc.data import REACTION_MT
 import openmc
-from ..chain import Chain, _get_chain
+from ..chain import Chain, _check_chain_for_pendf_library, _get_chain
 from ..nuclide import _ISOMER_SUFFIX
 
 
@@ -113,14 +113,17 @@ def _get_pendf_chain(chain_file: PathLike | Chain | None) -> Chain:
 
     The PENDF collapse always needs a chain: it is the authority for isomeric
     row names (each MF=10 ``LFS`` partial is bound to the chain reaction carrying
-    that ``pendf_lfs``). Raises a clear error when no chain can be resolved.
+    that ``pendf_lfs``). Raises a clear error when no chain can be resolved, or
+    when the chain is in the GENDF form.
     """
     if chain_file is None and 'chain_file' not in openmc.config:
         raise ValueError(
             'PENDF collapse requires chain_file -- the chain carries the '
             'isomer<->LFS mapping; build one with '
             'tools/add_pendf_isomeric_branching_to_chain.py')
-    return _get_chain(chain_file)
+    chain = _get_chain(chain_file)
+    _check_chain_for_pendf_library(chain)
+    return chain
 
 
 def _pendf_library_basename(pendf_library) -> str | None:

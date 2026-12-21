@@ -21,6 +21,7 @@ from openmc.exceptions import DataError
 import openmc.lib
 from openmc.mpi import comm
 from .abc import OperatorResult
+from .chain import _check_chain_for_pendf_library
 from .nuclide import _ISOMER_SUFFIX
 from .openmc_operator import OpenMCOperator
 from .pool import _distribute
@@ -252,7 +253,8 @@ class CoupledOperator(OpenMCOperator):
         ``DirectWithFluxHelper`` provides the tallied flux spectrum.
         With ``reaction_rate_mode='gendf-flux'`` (where it is required), it
         additionally provides the group-wise cross sections used to collapse
-        one-group reaction rates. Default is None.
+        one-group reaction rates. Not valid with
+        ``reaction_rate_mode="pendf-flux"``. Default is None.
     gendf_mt4_fallback : bool, optional
         Whether to compute (n,n') reaction rates by collapsing the tallied
         flux spectrum with GENDF MT=4 cross sections in the
@@ -359,6 +361,15 @@ class CoupledOperator(OpenMCOperator):
         if fission_yield_opts is None:
             fission_yield_opts = {}
 
+        # 'pendf-flux' takes every rate from the PENDF library and a chain goes
+        # with one library only, so a GENDF library would have no effect
+        if reaction_rate_mode == "pendf-flux" and gendf_library is not None:
+            raise ValueError(
+                "gendf_library cannot be used with "
+                "reaction_rate_mode='pendf-flux': this mode takes the "
+                "reaction rates and the isomeric branching from the "
+                "pendf_library.")
+
         # Cross-checks the mode against the library, opens a library given as a
         # path and settles the group structure. Everything is None unless the
         # mode is 'pendf-flux'. Done before super().__init__ because that call
@@ -405,6 +416,7 @@ class CoupledOperator(OpenMCOperator):
         if reaction_rate_mode == "pendf-flux":
             # Lazy import: chain_check reaches microxs, which imports this module
             from .pendf.chain_check import _verify_pendf_chain_stamp
+            _check_chain_for_pendf_library(self.chain)
             _verify_pendf_chain_stamp(self.chain, self._pendf_library)
         else:
             _check_chain_not_isomeric(self.chain)

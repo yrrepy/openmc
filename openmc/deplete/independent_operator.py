@@ -16,7 +16,7 @@ import openmc
 from openmc.checkvalue import check_type
 from openmc.mpi import comm
 from .abc import ReactionRateHelper, OperatorResult
-from .chain import _get_chain
+from .chain import _check_chain_for_gendf_library, _get_chain
 from .openmc_operator import OpenMCOperator
 from .pool import _distribute
 from .microxs import MicroXS
@@ -213,6 +213,11 @@ class IndependentOperator(OpenMCOperator):
             fission_q=fission_q,
             helper_kwargs=helper_kwargs,
             reduce_chain_level=reduce_chain_level)
+
+        # A chain in the PENDF form takes its isomeric branching from the
+        # MicroXS, so a GENDF library would have no effect
+        if gendf_library is not None:
+            _check_chain_for_gendf_library(self.chain)
 
         # Isomeric pathway reactions are matched to the chain by reaction type,
         # so a product-qualified pathway present on only one side would be

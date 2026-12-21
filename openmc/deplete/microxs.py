@@ -22,7 +22,8 @@ from openmc import StatePoint
 from openmc.mgxs import GROUP_STRUCTURES
 from openmc.data import REACTION_MT
 import openmc
-from .chain import Chain, REACTIONS, _get_chain
+from .chain import (Chain, REACTIONS, _check_chain_for_gendf_library,
+                    _get_chain)
 from .nuclide import _ISOMER_SUFFIX
 from .coupled_operator import _find_cross_sections, _get_nuclides_with_data
 from ..utility_funcs import h5py_file_or_group
@@ -281,6 +282,8 @@ def get_microxs_and_flux(
 
     # Determine what reactions and nuclides are available in chain
     chain = _get_chain(chain_file)
+    if gendf_library is not None:
+        _check_chain_for_gendf_library(chain)
     if reactions is None:
         reactions = chain.reactions
     nuclides_with_data = None
