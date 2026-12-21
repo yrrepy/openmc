@@ -110,11 +110,21 @@ element has the following attributes:
 The optional ``<isomeric_branching>`` element is a child of a ``<reaction>``
 element and records that a single reaction populates more than one isomeric
 state of the product nuclide (for example ``(n,gamma)`` producing both the
-ground state and one or more metastable states). It is used together with a
-GENDF cross-section library so that the split between states is computed from
-multigroup cross sections and the local flux spectrum at run time; see
-:ref:`gendf_depletion`. Exactly one ``<isomeric_branching>`` element is written
-per (nuclide, reaction type). The element has the following attributes:
+ground state and one or more metastable states). Exactly one
+``<isomeric_branching>`` element is written per (nuclide, reaction type). The
+element has two forms, and its LFS attribute selects how it is read:
+
+- **GENDF form** (``gendf_lfs``, or no LFS list): the reaction stays one
+  reaction. The split between states is computed at run time from the
+  multigroup cross sections of a GENDF library and the local flux spectrum; see
+  :ref:`gendf_depletion`.
+- **PENDF form** (``pendf_lfs``): each entry is read as a reaction of its own
+  with its own cross section, collapsed from a PENDF library. The ground-state
+  entry keeps the reaction type; a metastable entry gets the suffix of its
+  target, e.g. ``(n,gamma)_m1`` for ``In116_m1``.
+
+A chain is used with the library of its form. On export each element is written
+back in the form that was read. The element has the following attributes:
 
   :targets:
     Space-separated list of product nuclides, ground state first (e.g.
@@ -128,25 +138,31 @@ per (nuclide, reaction type). The element has the following attributes:
   :pendf_lfs:
     The PENDF form of ``gendf_lfs``: the same list of final-state (``LFS``)
     indices, one per entry in ``targets``, for a chain built from PENDF
-    ``MF=10`` partials.
+    ``MF=10`` partials. Its presence selects the PENDF form.
 
   :Q:
     Optional space-separated list of Q values in [eV], one per target. This is
     retained only for round-trip fidelity; it is not used when forming the
     transmutation matrix. The alias ``q_values`` is also accepted on read.
 
-Because the ``<isomeric_branching>`` element carries only *flags* (the targets
-and their LFS indices) and not the branching ratios themselves, the ratios are
-recomputed at run time from the GENDF cross sections weighted by the flux
-spectrum. This keeps a single chain valid across different spectra.
+Because the GENDF form carries only *flags* (the targets and their LFS indices)
+and not the branching ratios themselves, the ratios are recomputed at run time
+from the GENDF cross sections weighted by the flux spectrum. This keeps a
+single chain valid across different spectra.
 
 When a branched reaction is represented by a single ``<reaction>`` element, the
 scalar ``target`` and ``Q`` attributes are omitted from that ``<reaction>`` and
 the per-pathway lists on the ``<isomeric_branching>`` child are used instead. A
-reaction represented by several same-type ``<reaction>`` elements (one per
-static pathway) instead keeps its scalar ``target``, ``Q``, and
+GENDF-form reaction represented by several same-type ``<reaction>`` elements
+(one per static pathway) instead keeps its scalar ``target``, ``Q``, and
 ``branching_ratio`` on each element and carries the ``<isomeric_branching>``
 child on the first of them.
+
+In the PENDF form, a pathway whose target is not in the chain (after chain
+reduction) cannot be listed in ``targets``. Its group is then written as
+separate ``<reaction>`` elements, one per pathway, each with its own type
+(``(n,gamma)``, ``(n,gamma)_m1``, ...) and scalar ``pendf_lfs``. A chain file
+can hold both this and the folded element.
 
 .. note::
 

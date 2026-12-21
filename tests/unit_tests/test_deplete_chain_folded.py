@@ -4,7 +4,8 @@ Covers the canonical type-only ``<reaction>`` form whose single
 ``<isomeric_branching>`` child carries every pathway (ground included) in
 index-parallel whitespace-separated lists, its unfold into qualified
 :class:`~openmc.deplete.nuclide.ReactionTuple` objects at load, the refold at
-export, and back-compat with legacy qualified and GENDF-convention chains.
+export, back-compat with legacy qualified chains, and the GENDF form
+(``gendf_lfs`` child) that the GENDF reader takes instead.
 """
 
 from pathlib import Path
@@ -71,20 +72,20 @@ def test_legacy_and_folded_same_tuples():
     }
 
 
-def test_gendf_convention_child_loads():
-    """§5.3 GENDF child: ``gendf_lfs`` attr, ground in the list, element keeps
-    its Q/target; the per-entry Q falls back to the element Q."""
+@pytest.mark.parametrize("lfs_attr", [' gendf_lfs="0 1"', ''])
+def test_child_without_pendf_lfs_is_not_unfolded(lfs_attr):
+    """Only a ``pendf_lfs`` child is the PENDF form. A ``gendf_lfs`` child, or
+    one with no LFS list, is the GENDF form: the reaction stays one tuple."""
     xml = (
-        '<nuclide name="In115" reactions="2">'
+        '<nuclide name="In115" reactions="1">'
         '<reaction type="(n,gamma)" Q="6784720.0" target="In116">'
-        '<isomeric_branching targets="In116 In116_m1" gendf_lfs="0 1"/>'
+        f'<isomeric_branching targets="In116 In116_m1"{lfs_attr}/>'
         '</reaction>'
         '</nuclide>'
     )
-    assert set(_nuclide_from_xml(xml).reactions) == {
-        ReactionTuple("(n,gamma)", "In116", 6784720.0, 1.0, 0),
-        ReactionTuple("(n,gamma)_m1", "In116_m1", 6784720.0, 1.0, 1),
-    }
+    assert _nuclide_from_xml(xml).reactions == [
+        ReactionTuple("(n,gamma)", "In116", 6784720.0, 1.0, None),
+    ]
 
 
 def test_metastable_only_child_roundtrips():
@@ -107,23 +108,6 @@ def test_metastable_only_child_roundtrips():
     reparsed = _nuclide_from_xml(
         '<nuclide name="In115">' + _rxn_subtree(nuc) + '</nuclide>')
     assert set(reparsed.reactions) == set(nuc.reactions)
-
-
-def test_missing_pendf_lfs_tolerated():
-    """§5.5 no LFS attr -> pendf_lfs None; ground/metastable split falls back
-    to the target-name suffix."""
-    xml = (
-        '<nuclide name="In115" reactions="2">'
-        '<reaction type="(n,gamma)">'
-        '<isomeric_branching targets="In116 In116_m1"'
-        ' Q="6784720.0 6657450.0"/>'
-        '</reaction>'
-        '</nuclide>'
-    )
-    assert set(_nuclide_from_xml(xml).reactions) == {
-        ReactionTuple("(n,gamma)", "In116", 6784720.0, 1.0, None),
-        ReactionTuple("(n,gamma)_m1", "In116_m1", 6657450.0, 1.0, None),
-    }
 
 
 def test_missing_per_pathway_Q_tolerated():
@@ -218,6 +202,48 @@ def test_reduce_unfolded_chain_roundtrips(run_in_tmpdir):
     reduced.export_to_xml(str(out))
     reread = Chain.from_xml(str(out))
     assert set(reread["In115"].reactions) == before
+
+
+def test_each_reader_takes_its_own_children(run_in_tmpdir):
+    """The LFS attribute selects the reader. A ``pendf_lfs`` child becomes
+    separate reactions and stays out of the GENDF dictionaries; a ``gendf_lfs``
+    child stays one reaction and goes into them. Export writes each child back
+    in the form that was read."""
+    gendf_parent = (
+        '<nuclide name="Ag109" reactions="1">'
+        '<reaction type="(n,gamma)">'
+        '<isomeric_branching targets="Ag110 Ag110_m1" gendf_lfs="0 2"'
+        ' Q="6809200.0 6691600.0"/>'
+        '</reaction>'
+        '</nuclide>'
+        '<nuclide name="Ag110" reactions="0"/>'
+        '<nuclide name="Ag110_m1" reactions="0"/>'
+    )
+    src = Path('chain_two_forms.xml')
+    src.write_text(_CHAIN.replace(
+        '</depletion_chain>', gendf_parent + '</depletion_chain>'))
+    chain = Chain.from_xml(str(src))
+
+    assert [rx.type for rx in chain["In115"].reactions] == [
+        "(n,gamma)", "(n,gamma)_m1", "(n,gamma)_m2"]
+    assert chain["Ag109"].reactions == [
+        ReactionTuple("(n,gamma)", "Ag110", 6809200.0, 1.0, None)]
+    assert chain.isomeric_branching_targets == {
+        "Ag109": {"(n,gamma)": ["Ag110", "Ag110_m1"]}}
+    assert chain.isomeric_branching_lfs == {"Ag109": {"(n,gamma)": [0, 2]}}
+
+    out = Path('exported.xml')
+    chain.export_to_xml(str(out))
+    children = {
+        nuc.get('name'): dict(nuc.find('reaction/isomeric_branching').attrib)
+        for nuc in ET.parse(str(out)).getroot().findall('nuclide')
+        if nuc.find('reaction/isomeric_branching') is not None}
+    assert children == {
+        "In115": {'targets': 'In116 In116_m1 In116_m2', 'pendf_lfs': '0 1 4',
+                  'Q': '6784720.0 6657450.0 6495070.0'},
+        "Ag109": {'targets': 'Ag110 Ag110_m1', 'gendf_lfs': '0 2',
+                  'Q': '6809200.0 6691600.0'},
+    }
 
 
 def test_mixed_legacy_group_exports_stock_lossless():

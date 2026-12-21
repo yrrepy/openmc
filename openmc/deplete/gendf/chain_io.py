@@ -20,6 +20,9 @@ def _load_isomeric_branching_targets(root):
       per-pathway ``Q`` (or forward-compatible ``q_values``) parallel-list
       alongside ``targets``/``gendf_lfs``.
 
+    A child with a ``pendf_lfs`` list is the PENDF form and is skipped here;
+    :meth:`Nuclide.from_xml` reads it as separate reactions.
+
     The per-pathway Q list is retained in ``q_data`` purely so the writer can
     re-emit it via ``str()`` at full float precision (an exact round-trip); it
     is not consumed at runtime (Q does not enter :meth:`form_rxn_matrix`).
@@ -47,6 +50,10 @@ def _load_isomeric_branching_targets(root):
 
             iso_elem = reaction_elem.find('isomeric_branching')
             if iso_elem is not None:
+                # A child with a pendf_lfs list is the PENDF form:
+                # Nuclide.from_xml unfolds it into separate reactions
+                if iso_elem.get('pendf_lfs') is not None:
+                    continue
                 targets_attr = iso_elem.get('targets', '')
                 targets = targets_attr.split()
                 if targets:

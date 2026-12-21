@@ -122,10 +122,8 @@ def _unfold_isomeric_branching(base_type, iso_elem, elem_Q):
     """
     targets = get_text(iso_elem, "targets", "").split()
 
-    # LFS list: canonical 'pendf_lfs', or the GENDF-convention 'gendf_lfs'.
+    # A child with a 'gendf_lfs' list is the GENDF form and is never unfolded
     lfs_text = iso_elem.get("pendf_lfs")
-    if lfs_text is None:
-        lfs_text = iso_elem.get("gendf_lfs")
     lfs_vals = [int(v) for v in lfs_text.split()] if lfs_text is not None else None
     if lfs_vals is not None and len(lfs_vals) != len(targets):
         warn(f"isomeric_branching LFS count ({len(lfs_vals)}) != target count "
@@ -353,6 +351,20 @@ class Nuclide:
         # Check for reaction paths
         for reaction_elem in element.iter('reaction'):
             r_type = get_text(reaction_elem, "type")
+
+            # The LFS attribute of an <isomeric_branching> child selects the
+            # reader. With 'pendf_lfs' it is the PENDF form: every entry
+            # becomes its own product-qualified ReactionTuple and the element
+            # Q/target are ignored beyond the Q fallback. Any other child is
+            # the GENDF form: the reaction stays one tuple (below) and
+            # Chain.from_xml loads the child into the chain dictionaries.
+            iso_elem = reaction_elem.find('isomeric_branching')
+            if iso_elem is not None and iso_elem.get('pendf_lfs') is not None:
+                elem_Q = float(get_text(reaction_elem, "Q", 0.0))
+                nuc.reactions.extend(
+                    _unfold_isomeric_branching(r_type, iso_elem, elem_Q))
+                continue
+
             branching_ratio = float(get_text(reaction_elem, "branching_ratio", 1.0))
 
             # Read the scalar Q as raw text so an absent attribute can be told
