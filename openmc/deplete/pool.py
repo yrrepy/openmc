@@ -2,6 +2,9 @@
 
 Provided to avoid some circular imports
 """
+import inspect
+import warnings
+from functools import lru_cache
 from itertools import repeat, starmap
 from multiprocessing import Pool
 
@@ -11,6 +14,7 @@ from scipy.sparse import hstack, vstack
 from openmc.mpi import comm
 from .._sparse_compat import block_array, csc_array
 
+
 # Configurable switch that enables / disables the use of
 # multiprocessing routines during depletion
 USE_MULTIPROCESSING = True
@@ -19,7 +23,7 @@ USE_MULTIPROCESSING = True
 # calculations
 NUM_PROCESSES = None
 
-def _distribute(items):
+def _distribute(items: list) -> list:
     """Distribute items across MPI communicator
 
     Parameters
@@ -63,10 +67,14 @@ def _add_external_source(
 
     return matrices, n_solve
 
+@lru_cache(maxsize=None)
+def _accepts_isomeric_branching(matrix_func: callable) -> bool:
+    """Cached check for whether matrix_func accepts an isomeric_branching arg."""
+    return 'isomeric_branching' in inspect.signature(matrix_func).parameters
 
 def deplete(func, chain, n, rates, dt, current_timestep=None, matrix_func=None,
             transfer_rates=None, external_source_rates=None, substeps=1,
-            *matrix_args):
+            *matrix_args, operator=None):
     """Deplete materials using given reaction rates for a specified time
 
     Parameters
@@ -87,9 +95,9 @@ def deplete(func, chain, n, rates, dt, current_timestep=None, matrix_func=None,
         Current timestep index
     matrix_func : callable, optional
         Function to form the depletion matrix after calling ``matrix_func(chain,
-        rates, fission_yields)``, where ``fission_yields = {parent: {product:
-        yield_frac}}`` Expected to return the depletion matrix required by
-        ``func``
+        rates, fission_yields, isomeric_branching)``, where ``fission_yields = {parent: {product:
+        yield_frac}}`` and ``isomeric_branching = {parent: {reaction: {target: ratio}}}``
+        Expected to return the depletion matrix required by ``func``
     transfer_rates : openmc.deplete.TransferRates, Optional
         Transfer rates for continuous removal/feed.
 
@@ -102,6 +110,11 @@ def deplete(func, chain, n, rates, dt, current_timestep=None, matrix_func=None,
         Number of substeps to pass to solvers that support substepping.
     matrix_args: Any, optional
         Additional arguments passed to matrix_func
+    operator : OperatorBase, keyword-only, optional
+        Transport operator instance. If provided, isomeric branching data
+        will be extracted from operator._isomeric_branching
+
+        .. versionadded:: 0.15.4
 
     Returns
     -------
@@ -110,6 +123,7 @@ def deplete(func, chain, n, rates, dt, current_timestep=None, matrix_func=None,
         list contains the number of [atom] of each nuclide.
 
     """
+    # Operator now passed explicitly as parameter (clearer than hasattr detection)
     fission_yields = chain.fission_yields
     if len(fission_yields) == 1:
         fission_yields = repeat(fission_yields[0])
@@ -119,7 +133,34 @@ def deplete(func, chain, n, rates, dt, current_timestep=None, matrix_func=None,
             "equal to the number of compositions {}".format(
                 len(fission_yields), len(n)))
 
-    if matrix_func is None:
+    # Get isomeric branching from operator if available
+    isomeric_branching = None
+    if operator is not None:
+        isomeric_branching = getattr(operator, '_isomeric_branching', None)
+
+        if isomeric_branching is not None:
+            if len(isomeric_branching) == 1:
+                isomeric_branching = repeat(isomeric_branching[0])
+            elif len(isomeric_branching) != len(n):
+                warnings.warn(
+                    f"Isomeric branching list length ({len(isomeric_branching)}) "
+                    f"!= materials ({len(n)}). Disabling isomeric branching.",
+                    UserWarning
+                )
+                isomeric_branching = None
+
+    # Lazy: each matrix is formed just before its solve, then dropped. A
+    # matrix_func without an isomeric_branching parameter takes the plain path.
+    if isomeric_branching is not None and matrix_func is None:
+        matrices = (chain.form_matrix(rate, fission_yields=fy,
+                                      isomeric_branching=iso)
+                    for rate, fy, iso in zip(rates, fission_yields,
+                                             isomeric_branching))
+    elif (isomeric_branching is not None
+          and _accepts_isomeric_branching(matrix_func)):
+        matrices = map(matrix_func, repeat(chain), rates, fission_yields,
+                       isomeric_branching, *matrix_args)
+    elif matrix_func is None:
         matrices = map(chain.form_matrix, rates, fission_yields)
     else:
         matrices = map(matrix_func, repeat(chain), rates, fission_yields,

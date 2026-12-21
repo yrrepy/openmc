@@ -52,6 +52,17 @@ class OpenMCOperator(TransportOperator):
     reduce_chain_level : int, optional
         Depth of the search when reducing the depletion chain. The default
         value of ``None`` implies no limit on the depth.
+    keep_isomeric_siblings : bool, optional
+        Whether to keep all isomeric state siblings together during chain
+        reduction. Only takes effect when the chain carries isomeric-branching
+        metadata; with an official chain that has none, this flag is a no-op and
+        reduction matches upstream.
+
+        - True (default): Always keep all isomeric siblings (ground +
+          metastables) when any state is reachable. Required for correct
+          isomeric branching calculations. May increase chain size by 10-30%.
+        - False: Original behavior. Isomeric states treated independently.
+          May cause isomeric branching failures with partial exclusions.
 
     diff_volume_method : str
         Specifies how the volumes of the new materials should be found. Default
@@ -103,7 +114,8 @@ class OpenMCOperator(TransportOperator):
             diff_volume_method='divide equally',
             fission_q=None,
             helper_kwargs=None,
-            reduce_chain_level=None):
+            reduce_chain_level=None,
+            keep_isomeric_siblings=True):
 
         # If chain file was not specified, try to get it from global config
         if chain_file is None:
@@ -135,7 +147,8 @@ class OpenMCOperator(TransportOperator):
                 for name, _dens_percent, _dens_type in material.nuclides:
                     init_nuclides.add(name)
 
-            self.chain = self.chain.reduce(init_nuclides, reduce_chain_level)
+            self.chain = self.chain.reduce(init_nuclides, reduce_chain_level,
+                                          keep_isomeric_siblings=keep_isomeric_siblings)
 
         if diff_burnable_mats:
             self._differentiate_burnable_mats()
@@ -171,8 +184,10 @@ class OpenMCOperator(TransportOperator):
                              self.prev_res)
 
         # Create reaction rates array
+        dtype = getattr(self, '_depletion_dtype', None)
         self.reaction_rates = ReactionRates(
-            self.local_mats, self._burnable_nucs, self.chain.reactions)
+            self.local_mats, self._burnable_nucs, self.chain.reactions,
+            dtype=dtype)
 
         self._get_helper_classes(helper_kwargs)
 
@@ -230,7 +245,14 @@ class OpenMCOperator(TransportOperator):
 
         # Sort the sets
         burnable_mats = sorted(burnable_mats, key=lambda x: int(x[0]))
-        model_nuclides = sorted(model_nuclides)
+        # Chain order is already guaranteed below by seeding ``nuclides`` with
+        # ``chain.nuclide_dict``; this sort only fixes the order in which any
+        # trailing non-chain nuclides are appended. Break ties on the name so
+        # that order is deterministic (alphabetical), not hash-randomized.
+        chain_index = {n: i for i, n in enumerate(self.chain.nuclide_dict)}
+        model_nuclides = sorted(
+            model_nuclides,
+            key=lambda x: (chain_index.get(x, float('inf')), x))
 
         # Store material names for later use
         burnable_mats, self.name_list = zip(*burnable_mats)
@@ -265,7 +287,9 @@ class OpenMCOperator(TransportOperator):
             Results from a previous depletion calculation
 
         """
-        self.number = AtomNumber(local_mats, all_nuclides, volume, len(self.chain))
+        dtype = getattr(self, '_depletion_dtype', None)
+        self.number = AtomNumber(local_mats, all_nuclides, volume,
+                                 len(self.chain), dtype=dtype)
 
         # Now extract and store the number densities
         # From the geometry if no previous depletion results
