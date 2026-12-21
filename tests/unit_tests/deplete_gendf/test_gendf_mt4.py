@@ -103,14 +103,13 @@ def test_fallback_noop_without_nn_score():
 
 def test_flux_collapse_helper_fallback(monkeypatch):
     """FluxCollapseHelper overrides only the (n,n') CE collapse values."""
-    mock_nuc = Mock()
-    mock_nuc.collapse_rate = Mock(return_value=7.7)
-    monkeypatch.setattr(openmc.lib, 'nuclides',
-                        {'Al27': mock_nuc, 'Co59': mock_nuc})
-
     helper = FluxCollapseHelper(
         2, 2, ENERGIES, gendf_library=_coupled_gendf(),
         gendf_mt4_fallback=True)
+    # The CE collapse is one table per temperature; give every pair 7.7
+    monkeypatch.setattr(
+        helper, '_table',
+        lambda temperature: Mock(collapse=lambda flux: np.full((2, 2), 7.7)))
     helper._materials = [Mock(temperature=294.0)]
     helper._scores = ['(n,gamma)', "(n,n')"]
     helper._mts = [102, 4]

@@ -120,6 +120,21 @@ REACTIONS = {
 
 __all__ = ["Chain", "REACTIONS"]
 
+# Matches a trailing metastable state qualifier, e.g. the '_m1' in the
+# nuclide name 'Am242_m1' or in the product-qualified reaction type
+# '(n,gamma)_m1'. Used by :func:`_strip_metastable_suffix`.
+_METASTABLE_SUFFIX = re.compile(r'_m\d+$')
+
+
+def _strip_metastable_suffix(name):
+    """Strip a trailing metastable ``_m<digits>`` qualifier from a string.
+
+    Serves both nuclide names (e.g. ``'Am242_m1'`` -> ``'Am242'``) and
+    product-qualified reaction-type strings (e.g. ``'(n,gamma)_m1'`` ->
+    ``'(n,gamma)'``). Strings without such a suffix are returned unchanged.
+    """
+    return _METASTABLE_SUFFIX.sub('', name)
+
 
 def _load_isomeric_branching_targets(root):
     """Delegates to :func:`openmc.deplete.gendf.chain_io._load_isomeric_branching_targets`."""
@@ -298,6 +313,11 @@ class Chain:
         self.isomeric_branching_q = None
         self.isomeric_branching_embedded = None
         self.reduce_pruned_targets = None
+        # Unknown attributes on the <depletion_chain> root element, preserved
+        # verbatim across from_xml -> export_to_xml (e.g. the PENDF provenance
+        # stamp the chain patcher writes). Empty for a vanilla chain, so nothing
+        # extra is emitted and the output stays byte-identical.
+        self.root_attrs: dict = {}
 
     def __contains__(self, nuclide):
         return nuclide in self.nuclide_dict
@@ -585,6 +605,10 @@ class Chain:
         # Load XML tree
         root = ET.parse(str(filename))
 
+        # Preserve any attributes on the <depletion_chain> root element (e.g.
+        # the PENDF provenance stamp) so export_to_xml can re-emit them.
+        chain.root_attrs = dict(root.getroot().attrib)
+
         for i, nuclide_elem in enumerate(root.findall('nuclide')):
             this_q = fission_q.get(get_text(nuclide_elem, "name"))
 
@@ -622,6 +646,10 @@ class Chain:
         """
 
         root_elem = ET.Element('depletion_chain')
+        # Re-emit any preserved root attributes (e.g. the PENDF provenance
+        # stamp). A vanilla chain carries none, so nothing is emitted here.
+        for key, value in getattr(self, 'root_attrs', {}).items():
+            root_elem.set(key, str(value))
         for nuclide in self.nuclides:
             root_elem.append(nuclide.to_xml_element())
 
@@ -774,7 +802,10 @@ class Chain:
             nuc_rates = rates[nuc_ind, :]
             nuc_iso = iso_branching.get(nuc.name, {})
 
-            for r_type, target, _, br in nuc.reactions:
+            for rx in nuc.reactions:
+                r_type = rx.type
+                target = rx.target
+                br = rx.branching_ratio
                 r_id = index_rx[r_type]
                 path_rate = nuc_rates[r_id]
 
@@ -841,9 +872,11 @@ class Chain:
                             k = self.nuclide_dict[target]
                             setval(k, i, path_rate * br)
                     # Determine light nuclide production, e.g., (n,d) should
-                    # produce H2
+                    # produce H2. Product-qualified types ((n,gamma)_m1)
+                    # share their base type's secondaries.
                     if path_rate != 0.0:
-                        light_nucs = REACTIONS[r_type].secondaries
+                        base_type = _strip_metastable_suffix(r_type)
+                        light_nucs = REACTIONS[base_type].secondaries
                         for light_nuc in light_nucs:
                             k = self.nuclide_dict.get(light_nuc)
                             if k is not None:
@@ -1572,9 +1605,12 @@ class Chain:
                         previous.yield_data.restrict_products(name_sort))
                     if new_yields is not None:
                         new_nuclide.add_reaction(*rx)
-                # Maintain total destruction rates but set no target
+                # Maintain total destruction rates but set no target. Keep the
+                # pendf_lfs so the PENDF collapse can still bind this
+                # pathway's MF=10 partial to its (now untracked) row.
                 else:
-                    new_nuclide.add_reaction(rx.type, None, rx.Q, rx.branching_ratio)
+                    new_nuclide.add_reaction(rx.type, None, rx.Q,
+                                             rx.branching_ratio, rx.pendf_lfs)
 
             new_chain.add_nuclide(new_nuclide)
 
@@ -1658,6 +1694,10 @@ class Chain:
 
         # Pre-compute isomeric families cache for the reduced chain
         new_chain._build_isomeric_families_cache()
+
+        # Carry the root attributes (e.g. the PENDF provenance stamp) through
+        # reduce so a reduced-then-exported chain stays self-identifying.
+        new_chain.root_attrs = dict(getattr(self, 'root_attrs', {}))
 
         return new_chain
 

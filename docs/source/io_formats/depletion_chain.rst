@@ -96,6 +96,11 @@ element has the following attributes:
   :branching_ratio:
     The branching ratio for the reaction
 
+  :pendf_lfs:
+    Optional informational MF=10 final-state (``LFS``) level index of the PENDF
+    partial the reaction was built from. Absent when the reaction is not backed
+    by an MF=10 partial. Ignored by the depletion solve.
+
 .. _io_chain_isomeric_branching:
 
 --------------------------------
@@ -119,6 +124,11 @@ per (nuclide, reaction type). The element has the following attributes:
     Space-separated list of final-state (LFS) indices, one per entry in
     ``targets``, used to select the matching GENDF ``MF=10`` production section
     for each state. The list length must equal the number of ``targets``.
+
+  :pendf_lfs:
+    The PENDF form of ``gendf_lfs``: the same list of final-state (``LFS``)
+    indices, one per entry in ``targets``, for a chain built from PENDF
+    ``MF=10`` partials.
 
   :Q:
     Optional space-separated list of Q values in [eV], one per target. This is

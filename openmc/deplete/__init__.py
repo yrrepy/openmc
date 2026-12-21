@@ -12,6 +12,7 @@ from .coupled_operator import *
 from .independent_operator import *
 from .microxs import *
 from .gendf import *
+from .pendf.collapse import get_pendf_microxs_and_flux
 from .reaction_rates import *
 from .atom_number import *
 from .stepresult import *

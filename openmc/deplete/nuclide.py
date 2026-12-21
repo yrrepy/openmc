@@ -4,6 +4,7 @@ Contains the per-nuclide components of a depletion chain.
 """
 
 import bisect
+import re
 from collections.abc import Mapping
 from collections import namedtuple, defaultdict
 from warnings import warn
@@ -46,7 +47,9 @@ except AttributeError:
     pass
 
 
-ReactionTuple = namedtuple('ReactionTuple', 'type target Q branching_ratio')
+ReactionTuple = namedtuple(
+    'ReactionTuple', 'type target Q branching_ratio pendf_lfs',
+    defaults=(None,))
 ReactionTuple.__doc__ = """\
 Transmutation reaction information
 
@@ -63,6 +66,11 @@ Q : float
     Q value of the reaction in [eV]
 branching_ratio : float
     Branching ratio of the reaction
+pendf_lfs : int or None
+    Informational MF=10 final-state (``LFS``) level index of the PENDF
+    partial this reaction was built from, or ``None`` when the reaction is
+    not backed by an MF=10 partial. Purely an audit record; nothing in the
+    depletion solve keys on it.
 
 """
 try:
@@ -70,8 +78,91 @@ try:
     ReactionTuple.target.__doc__ = None
     ReactionTuple.Q.__doc__ = None
     ReactionTuple.branching_ratio.__doc__ = None
+    ReactionTuple.pendf_lfs.__doc__ = None
 except AttributeError:
     pass
+
+
+# Trailing metastable qualifier, e.g. the '_m1' in the product name 'In116_m1'
+# or in the product-qualified reaction type '(n,gamma)_m1'. The captured group
+# is the isomer ordinal used when folding/unfolding <isomeric_branching>.
+_ISOMER_SUFFIX = re.compile(r'_m(\d+)$')
+
+
+def _isomer_ordinal(name):
+    """Return the ``_m<n>`` isomer ordinal of a name, or 0 when it has none."""
+    match = _ISOMER_SUFFIX.search(name)
+    return int(match.group(1)) if match else 0
+
+
+def _unfold_isomeric_branching(base_type, iso_elem, elem_Q):
+    """Expand a folded ``<isomeric_branching>`` child into ReactionTuples.
+
+    Each index-parallel list entry becomes one qualified
+    :class:`ReactionTuple`. The ground pathway keeps ``base_type``; a metastable
+    pathway gets an ``_m<n>`` suffix where ``n`` is the isomer ordinal parsed
+    from the *target* name (not the LFS value). See the Phase 1 chain spec.
+
+    A non-zero LFS whose target carries NO ``_m<n>`` suffix is a
+    GROUND-RECIPIENT entry: the patcher's ``--orphan-policy reattribute`` folds
+    an unidentified level's share into the reaction's ground product, which
+    keeps the level's own LFS (and Q) while naming the ground as its target.
+    Such an entry is read back as a second ``base_type`` pathway -- the LFS
+    distinguishes the two, and the collapse sums same-named rows by design.
+
+    Parameters
+    ----------
+    base_type : str
+        Reaction type from the parent ``<reaction>`` element, e.g. ``'(n,gamma)'``.
+    iso_elem : lxml.etree._Element
+        The ``<isomeric_branching>`` child.
+    elem_Q : float
+        Q value on the parent element, used as the per-entry fallback when the
+        child omits ``Q`` (and its ``q_values`` legacy alias).
+    """
+    targets = get_text(iso_elem, "targets", "").split()
+
+    # LFS list: canonical 'pendf_lfs', or the GENDF-convention 'gendf_lfs'.
+    lfs_text = iso_elem.get("pendf_lfs")
+    if lfs_text is None:
+        lfs_text = iso_elem.get("gendf_lfs")
+    lfs_vals = [int(v) for v in lfs_text.split()] if lfs_text is not None else None
+    if lfs_vals is not None and len(lfs_vals) != len(targets):
+        warn(f"isomeric_branching LFS count ({len(lfs_vals)}) != target count "
+             f"({len(targets)}) for reaction '{base_type}'; ignoring LFS")
+        lfs_vals = None
+
+    # Per-entry Q values, else the element Q (or 0.0) applies to every entry.
+    # Canonical attribute is 'Q'; 'q_values' is the legacy alias (dual-read).
+    q_text = iso_elem.get("Q")
+    if q_text is None:
+        q_text = iso_elem.get("q_values")
+    q_vals = [float(v) for v in q_text.split()] if q_text is not None else None
+    if q_vals is not None and len(q_vals) != len(targets):
+        warn(f"isomeric_branching Q count ({len(q_vals)}) != target "
+             f"count ({len(targets)}) for reaction '{base_type}'; using element Q")
+        q_vals = None
+
+    reactions = []
+    for i, target in enumerate(targets):
+        lfs = lfs_vals[i] if lfs_vals is not None else None
+        Q = q_vals[i] if q_vals is not None else elem_Q
+
+        # Ground vs metastable: keyed on LFS when known, else the target suffix.
+        ordinal = _isomer_ordinal(target)
+        is_ground = (lfs == 0) if lfs is not None else (ordinal == 0)
+        # A ground-named target is a ground pathway whatever its LFS: with
+        # lfs == 0 it is the reaction's own ground row, with lfs != 0 it is a
+        # ground-RECIPIENT fold (see the docstring). Only the target name can
+        # carry an isomer ordinal, so there is nothing else such an entry could
+        # mean and nothing is lost by reading it.
+        if is_ground or ordinal == 0:
+            r_type = base_type
+        else:
+            r_type = f"{base_type}_m{ordinal}"
+        reactions.append(ReactionTuple(r_type, target, Q, 1.0, lfs))
+
+    return reactions
 
 
 class Nuclide:
@@ -99,7 +190,8 @@ class Nuclide:
         Number of possible reaction pathways.
     reactions : list of openmc.deplete.ReactionTuple
         Reaction information. Each element of the list is a named tuple with
-        attribute 'type', 'target', 'Q', and 'branching_ratio'.
+        attributes 'type', 'target', 'Q', 'branching_ratio', and the optional
+        informational 'pendf_lfs'.
     sources : dict
         Dictionary mapping particle type as string to energy distribution of
         decay source represented as :class:`openmc.stats.Univariate`
@@ -182,7 +274,7 @@ class Nuclide:
             DecayTuple(type, target, branching_ratio)
         )
 
-    def add_reaction(self, type, target, Q, branching_ratio):
+    def add_reaction(self, type, target, Q, branching_ratio, pendf_lfs=None):
         """Add transmutation reaction to the nuclide
 
         Parameters
@@ -198,10 +290,14 @@ class Nuclide:
             Q value of the reaction in [eV]
         branching_ratio : float
             Branching ratio of the reaction
+        pendf_lfs : int or None, optional
+            Informational MF=10 final-state (``LFS``) level index of the PENDF
+            partial this reaction was built from. ``None`` (the default) marks a
+            reaction that is not backed by an MF=10 partial.
 
         """
         self.reactions.append(
-            ReactionTuple(type, target, Q, branching_ratio)
+            ReactionTuple(type, target, Q, branching_ratio, pendf_lfs)
         )
 
     @classmethod
@@ -276,6 +372,11 @@ class Nuclide:
             # reaches; everywhere else Q is merely copied.
             Q_text = get_text(reaction_elem, "Q")
 
+            # Optional informational MF=10 LFS level; absent -> not MF=10-backed
+            pendf_lfs = get_text(reaction_elem, "pendf_lfs")
+            if pendf_lfs is not None:
+                pendf_lfs = int(pendf_lfs)
+
             # If the type is not fission, get target and Q value, otherwise
             # just set null values
             if r_type != 'fission':
@@ -304,7 +405,7 @@ class Nuclide:
 
             # Append reaction
             nuc.reactions.append(ReactionTuple(
-                r_type, target, Q, branching_ratio))
+                r_type, target, Q, branching_ratio, pendf_lfs))
 
         fpy_elem = element.find('neutron_fission_yields')
         if fpy_elem is not None:
@@ -358,14 +459,59 @@ class Nuclide:
                 elem.append(src_elem)
 
         elem.set('reactions', str(len(self.reactions)))
-        for rx, daughter, Q, br in self.reactions:
-            rx_elem = ET.SubElement(elem, 'reaction')
-            rx_elem.set('type', rx)
-            rx_elem.set('Q', str(Q))
-            if daughter is not None:
-                rx_elem.set('target', daughter)
-            if br != 1.0:
-                rx_elem.set('branching_ratio', str(br))
+
+        # Refold isomeric pathway groups into the canonical type-only
+        # <reaction> + <isomeric_branching> form. Folding demands complete,
+        # unambiguous pathway data: a product-qualified member plus a target
+        # and a DISTINCT known LFS on every member. Legacy chains can carry
+        # duplicate per-level entries (same base type, several Q values, no
+        # LFS) alongside the qualified pair -- those groups, and any group
+        # with missing data, serialize stock so the round trip is lossless.
+        grouped = defaultdict(list)
+        for rx in self.reactions:
+            grouped[_ISOMER_SUFFIX.sub('', rx.type)].append(rx)
+
+        def _foldable(group):
+            if not any(_ISOMER_SUFFIX.search(rx.type) for rx in group):
+                return False
+            if any(rx.target is None or rx.pendf_lfs is None for rx in group):
+                return False
+            lfs = [rx.pendf_lfs for rx in group]
+            return len(set(lfs)) == len(lfs)
+
+        foldable = {base for base, group in grouped.items()
+                    if _foldable(group)}
+
+        # Emit in original reaction order; a folded group appears once, at its
+        # first member's position.
+        emitted = set()
+        for rx in self.reactions:
+            base_type = _ISOMER_SUFFIX.sub('', rx.type)
+            if base_type in foldable:
+                if base_type in emitted:
+                    continue
+                emitted.add(base_type)
+                ordered = sorted(grouped[base_type],
+                                 key=lambda r: r.pendf_lfs)
+                rx_elem = ET.SubElement(elem, 'reaction')
+                rx_elem.set('type', base_type)
+                iso_elem = ET.SubElement(rx_elem, 'isomeric_branching')
+                iso_elem.set('targets',
+                             ' '.join(r.target for r in ordered))
+                iso_elem.set('pendf_lfs',
+                             ' '.join(str(r.pendf_lfs) for r in ordered))
+                iso_elem.set('Q',
+                             ' '.join(str(r.Q) for r in ordered))
+            else:
+                rx_elem = ET.SubElement(elem, 'reaction')
+                rx_elem.set('type', rx.type)
+                rx_elem.set('Q', str(rx.Q))
+                if rx.target is not None:
+                    rx_elem.set('target', rx.target)
+                if rx.branching_ratio != 1.0:
+                    rx_elem.set('branching_ratio', str(rx.branching_ratio))
+                if rx.pendf_lfs is not None:
+                    rx_elem.set('pendf_lfs', str(rx.pendf_lfs))
 
         if self.yield_data:
             fpy_elem = ET.SubElement(elem, 'neutron_fission_yields')

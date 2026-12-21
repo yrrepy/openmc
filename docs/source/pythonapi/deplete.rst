@@ -66,6 +66,16 @@ cross sections. The following function can be used to generate this information:
    :template: myfunction.rst
 
    get_microxs_and_flux
+   get_pendf_microxs_and_flux
+
+A depletion chain whose reactions follow the isomeric production pathways of a
+preprocessed PENDF library (rather than tabulated branching ratios) can be built
+by patching an existing chain with the
+``tools/add_pendf_isomeric_branching_to_chain.py`` command-line tool. It reads
+MF=10 isomeric production cross sections from a PENDF HDF5 library (or a
+directory of ASC PENDF tapes), maps each metastable final level to the correct
+``_m{n}`` product via decay-library excitation-energy matching, and writes the
+folded ``<isomeric_branching>`` chain form.
 
 The multigroup fluxes returned by :func:`get_microxs_and_flux` are instances of
 the :class:`Flux` class, a :class:`numpy.ndarray` subclass that also carries the
@@ -219,6 +229,7 @@ total system energy.
    helpers.EnergyScoreHelper
    helpers.FissionYieldCutoffHelper
    helpers.FluxCollapseHelper
+   pendf.helpers.PendfFluxCollapseHelper
 
 The :class:`openmc.deplete.IndependentOperator` uses inner classes subclassed
 from those listed above to perform similar calculations.
