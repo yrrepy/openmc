@@ -158,3 +158,28 @@ def test_prefiltered_skips_validation(tmp_path):
         _prefiltered=True,
     )
     assert len(op.cross_sections) == 2
+
+
+def test_float32_rates_at_low_flux():
+    """Float32 arrays give the reaction rates of float64 arrays at a low flux.
+
+    A rate per source particle and atom of about 1e-45 is below the float32
+    range, so the operator must not hold the rates in that form.
+    """
+    micro_xs = MicroXS.from_csv(ONE_GROUP_XS)
+    micro_xs32 = MicroXS(micro_xs.data.astype(np.float32), micro_xs.nuclides,
+                         micro_xs.reactions)
+    flux = 1.0e-22        # [n-cm/src]
+    source_rate = 1.0e20  # [n/s]
+
+    rates = {}
+    for mat_id, micro in enumerate((micro_xs, micro_xs32), start=1):
+        op = IndependentOperator(
+            [_make_material(mat_id)], [flux], [micro], CHAIN_PATH,
+            normalization_mode='source-rate')
+        res = op(op.initial_condition(), source_rate)
+        assert res.rates.dtype == micro.data.dtype
+        rates[micro.data.dtype.name] = np.array(res.rates, dtype=np.float64)
+
+    assert np.count_nonzero(rates['float64']) > 0
+    np.testing.assert_allclose(rates['float32'], rates['float64'], rtol=1e-6)

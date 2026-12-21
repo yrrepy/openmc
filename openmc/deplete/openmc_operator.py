@@ -535,6 +535,12 @@ class OpenMCOperator(TransportOperator):
 
         fission_ind = rates.index_rx.get("fission")
 
+        # A rate per source particle and atom can be below the float32 range
+        # (1.2e-38). Arrays narrower than float64 hold it without the 1e-24
+        # [cm^2/b], which is applied below together with the source rate.
+        # The float64 arithmetic is not changed.
+        narrow = rates.dtype.itemsize < 8
+
         # Reset the cached material reaction rates tallies
         self._rate_helper.reset_tally_means()
 
@@ -559,17 +565,23 @@ class OpenMCOperator(TransportOperator):
             fission_yields.append(self._yield_helper.weighted_yields(i))
 
             # Accumulate energy from fission
-            volume_b_cm = 1e24 * self.number.get_mat_volume(mat)
+            volume = self.number.get_mat_volume(mat)
+            volume_b_cm = 1e24 * volume
             if fission_ind is not None:
                 atom_per_bcm = number / volume_b_cm
                 fission_rates = tally_rates[:, fission_ind] * atom_per_bcm
                 self._normalization_helper.update(fission_rates)
 
-            # Divide by [b-cm] to get [(reactions/src)/atom]
-            rates[i] = tally_rates / volume_b_cm
+            if narrow:
+                # Divide by [cm^3] to get [(reactions/src)*(b/cm^2)/atom]
+                rates[i] = tally_rates / volume
+            else:
+                # Divide by [b-cm] to get [(reactions/src)/atom]
+                rates[i] = tally_rates / volume_b_cm
 
         # Scale reaction rates to obtain units of [(reactions/sec)/atom]
-        rates *= self._normalization_helper.factor(source_rate)
+        factor = self._normalization_helper.factor(source_rate)
+        rates *= factor * 1e-24 if narrow else factor
 
         # Store new fission yields on the chain
         self.chain.fission_yields = fission_yields
