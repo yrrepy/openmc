@@ -350,6 +350,8 @@ list(APPEND libopenmc_SOURCES
   src/field.cpp
   src/file_utils.cpp
   src/finalize.cpp
+  src/gendf.cpp
+  src/gendf_parser.cpp
   src/geometry.cpp
   src/geometry_aux.cpp
   src/hdf5_interface.cpp

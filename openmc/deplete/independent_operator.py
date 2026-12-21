@@ -16,11 +16,16 @@ import openmc
 from openmc.checkvalue import check_type
 from openmc.mpi import comm
 from .abc import ReactionRateHelper, OperatorResult
+from .chain import _check_chain_for_gendf_library, _get_chain
 from .openmc_operator import OpenMCOperator
 from .pool import _distribute
 from .microxs import MicroXS
+from .microxs_io import _load_local_microxs, _read_global_material_count
+from .pendf.chain_check import _check_pathway_consistency
+from .nuclide import _ISOMER_SUFFIX
 from .results import Results
 from .helpers import ChainFissionHelper, ConstantFissionYieldHelper, SourceRateHelper
+from .gendf.operators import _setup_independent_isomeric_branching
 
 
 class IndependentOperator(OpenMCOperator):
@@ -68,12 +73,35 @@ class IndependentOperator(OpenMCOperator):
         ``"normalization_mode" == "fission-q"``.
     reduce_chain_level : int, optional
         Depth of the search when reducing the depletion chain. The default
-        value of ``None`` implies no limit on the depth.
+        value of ``None`` implies no limit on the depth. Not supported when
+        the operator is created via :meth:`from_microxs_file` (raises
+        ``ValueError``).
+    keep_isomeric_siblings : bool, optional
+        Whether to keep all isomeric state siblings together during chain
+        reduction. Only takes effect when the chain carries
+        isomeric-branching metadata; chains without any (e.g. official
+        chains) are unaffected by this flag:
+
+        - True (default): Always keep all isomeric siblings (ground +
+          metastables) when any state is reachable. Required for correct
+          isomeric branching calculations. May increase chain size by 10-30%.
+        - False: Original behavior. Isomeric states treated independently.
+          May cause isomeric branching failures with partial exclusions.
+
+        .. versionadded:: 0.15.4
+
     fission_yield_opts : dict of str to option, optional
         Optional arguments to pass to the
         :class:`openmc.deplete.helpers.FissionYieldHelper` object. Will be
         passed directly on to the helper. Passing a value of None will use the
         defaults for the associated helper.
+    gendf_library : openmc.deplete.gendf.GENDFLibrary, optional
+        GENDF library for on-the-fly multigroup cross-section lookup when
+        MicroXS contains only single-group (collapsed) data. When provided,
+        enables correct isomeric branching for workflows that use collapsed
+        cross-sections (e.g., activator scripts). Default is None.
+
+        .. versionadded:: 0.15.4
 
     Attributes
     ----------
@@ -116,17 +144,30 @@ class IndependentOperator(OpenMCOperator):
                  fission_q=None,
                  prev_results=None,
                  reduce_chain_level=None,
-                 fission_yield_opts=None):
+                 keep_isomeric_siblings=True,
+                 fission_yield_opts=None,
+                 gendf_library=None,
+                 _prefiltered=False,
+                 _precomputed_metadata=None):
         # Validate micro-xs parameters
         check_type('materials', materials, Iterable, openmc.Material)
         check_type('micros', micros, Iterable, MicroXS)
         materials = openmc.Materials(materials)
 
-        if not (len(fluxes) == len(micros) == len(materials)):
-            msg = (f'The length of fluxes ({len(fluxes)}) should be equal to '
-                   f'the length of micros ({len(micros)}) and the length of '
-                   f'materials ({len(materials)}).')
-            raise ValueError(msg)
+        # Store before super().__init__() so _get_burnable_mats() override sees it
+        self._precomputed_metadata = _precomputed_metadata
+
+        if _prefiltered and reduce_chain_level is not None:
+            raise ValueError(
+                "reduce_chain_level is not supported with from_microxs_file "
+                "(materials are pre-filtered to local-only)")
+
+        if not _prefiltered:
+            if not (len(fluxes) == len(micros) == len(materials)):
+                msg = (f'The length of fluxes ({len(fluxes)}) should be equal '
+                       f'to the length of micros ({len(micros)}) and the '
+                       f'length of materials ({len(materials)}).')
+                raise ValueError(msg)
 
         if keff is not None:
             check_type('keff', keff, tuple, float)
@@ -139,12 +180,31 @@ class IndependentOperator(OpenMCOperator):
         helper_kwargs = {'normalization_mode': normalization_mode,
                          'fission_yield_opts': fission_yield_opts}
 
-        # Sort fluxes and micros in same order that materials get sorted
-        index_sort = np.argsort([mat.id for mat in materials])
-        fluxes = [fluxes[i] for i in index_sort]
-        micros = [micros[i] for i in index_sort]
+        # Detect dtype from MicroXS data (e.g. float32 from HDF5)
+        if micros and hasattr(micros[0], 'data'):
+            self._depletion_dtype = micros[0].data.dtype
+        else:
+            self._depletion_dtype = None
 
-        self.fluxes = fluxes
+        if not _prefiltered:
+            # Sort fluxes and micros in same order that materials get sorted
+            index_sort = np.argsort([mat.id for mat in materials])
+            fluxes = [fluxes[i] for i in index_sort]
+            micros = [micros[i] for i in index_sort]
+
+        # Store per-material flux with optional energy bounds. Accept
+        # (flux, energy_bounds) tuples, a Flux ndarray subclass (carries
+        # .energy_bounds), or a bare array.
+        self._flux_with_energy = []
+        for flux_item in fluxes:
+            if isinstance(flux_item, tuple) and len(flux_item) == 2:
+                flux_arr, energy_bounds = flux_item
+            elif getattr(flux_item, 'energy_bounds', None) is not None:
+                flux_arr = np.asarray(flux_item)
+                energy_bounds = flux_item.energy_bounds
+            else:
+                flux_arr, energy_bounds = flux_item, None
+            self._flux_with_energy.append((flux_arr, energy_bounds))
         super().__init__(
             materials=materials,
             cross_sections=micros,
@@ -153,6 +213,62 @@ class IndependentOperator(OpenMCOperator):
             fission_q=fission_q,
             helper_kwargs=helper_kwargs,
             reduce_chain_level=reduce_chain_level)
+
+        # A chain in the PENDF form takes its isomeric branching from the
+        # MicroXS, so a GENDF library would have no effect
+        if gendf_library is not None:
+            _check_chain_for_gendf_library(self.chain)
+
+        # Isomeric pathway reactions are matched to the chain by reaction type,
+        # so a product-qualified pathway present on only one side would be
+        # silently dropped or zeroed; fail loudly instead (chain is the reduced
+        # one built above). Ordinary non-isomeric usage is untouched.
+        for micro in self.cross_sections:
+            _check_pathway_consistency(self.chain, micro)
+
+        # Announce PENDF isomeric branching once at setup, mirroring the GENDF
+        # operator's banner idiom (plain rank-0 print; see openmc/deplete/abc.py).
+        # Two-sided guard: the reduced chain must carry a pendf_lfs-qualified
+        # '_m'-suffixed reaction AND the MicroXS must actually resolve at least
+        # one product-qualified ('_m'-suffixed) reaction. A stock chain or an
+        # all-fallback MicroXS with zero qualified rows stays silent.
+        chain_has_isomeric = any(
+            rx.pendf_lfs is not None and _ISOMER_SUFFIX.search(rx.type)
+            for nuc in self.chain.nuclides
+            for rx in nuc.reactions)
+        micro_has_isomeric = any(
+            _ISOMER_SUFFIX.search(rx)
+            for micro in self.cross_sections
+            for rx in micro.reactions)
+        if comm.rank == 0 and chain_has_isomeric and micro_has_isomeric:
+            print("[openmc.deplete] Depletion is using PENDF Isomeric Branching")
+
+        # Filter to local materials only (MPI distribution)
+        if comm.size > 1:
+            if not _prefiltered:
+                local_indices = [self._mat_index_map[m]
+                                 for m in self.local_mats]
+                self.cross_sections = [self.cross_sections[i] for i in local_indices]
+                self._flux_with_energy = [self._flux_with_energy[i] for i in local_indices]
+
+            # Remap to 0-based local indices
+            self._mat_index_map = {
+                lm: i for i, lm in enumerate(self.local_mats)}
+            # Filter materials if not already local-only
+            if self._precomputed_metadata is None:
+                local_set = set(self.local_mats)
+                self.materials = openmc.Materials(
+                    [m for m in self.materials if str(m.id) in local_set])
+
+        self._gendf_library = gendf_library
+
+        # Setup isomeric branching after initialization
+        self._setup_isomeric_branching()
+
+    @property
+    def fluxes(self):
+        """List of flux arrays, derived from _flux_with_energy."""
+        return [f for f, _ in self._flux_with_energy]
 
     @classmethod
     def from_nuclides(cls, volume, nuclides,
@@ -165,7 +281,9 @@ class IndependentOperator(OpenMCOperator):
                       fission_q=None,
                       prev_results=None,
                       reduce_chain_level=None,
-                      fission_yield_opts=None):
+                      keep_isomeric_siblings=True,
+                      fission_yield_opts=None,
+                      gendf_library=None):
         """
         Alternate constructor from a dictionary of nuclide concentrations
 
@@ -202,11 +320,26 @@ class IndependentOperator(OpenMCOperator):
         reduce_chain_level : int, optional
             Depth of the search when reducing the depletion chain. The default
             value of ``None`` implies no limit on the depth.
+        keep_isomeric_siblings : bool, optional
+            Whether to keep all isomeric state siblings together during chain
+            reduction. Only takes effect when the chain carries
+            isomeric-branching metadata; chains without any (e.g. official
+            chains) are unaffected by this flag:
+
+            - True (default): Always keep all isomeric siblings (ground +
+              metastables) when any state is reachable. Required for correct
+              isomeric branching calculations. May increase chain size by 10-30%.
+            - False: Original behavior. Isomeric states treated independently.
+              May cause isomeric branching failures with partial exclusions.
+
         fission_yield_opts : dict of str to option, optional
             Optional arguments to pass to the
             :class:`openmc.deplete.helpers.FissionYieldHelper` class. Will be
             passed directly on to the helper. Passing a value of None will use
             the defaults for the associated helper.
+        gendf_library : openmc.deplete.gendf.GENDFLibrary, optional
+            GENDF library for on-the-fly multigroup cross-section lookup.
+            Default is None.
 
         """
         check_type('nuclides', nuclides, dict, str)
@@ -222,7 +355,120 @@ class IndependentOperator(OpenMCOperator):
                    fission_q=fission_q,
                    prev_results=prev_results,
                    reduce_chain_level=reduce_chain_level,
-                   fission_yield_opts=fission_yield_opts)
+                   keep_isomeric_siblings=keep_isomeric_siblings,
+                   fission_yield_opts=fission_yield_opts,
+                   gendf_library=gendf_library)
+
+    @classmethod
+    def from_microxs_file(
+        cls,
+        materials,
+        microxs_file,
+        chain_file=None,
+        keff=None,
+        normalization_mode='fission-q',
+        fission_q=None,
+        prev_results=None,
+        reduce_chain_level=None,
+        keep_isomeric_siblings=True,
+        fission_yield_opts=None,
+        gendf_library=None,
+        mmap=False,
+    ):
+        """Construct operator from a pre-written MicroXS HDF5 file.
+
+        Each MPI rank reads only its local material slices from the file,
+        eliminating the memory peak from loading all cross sections at once.
+
+        .. versionadded:: 0.15.4
+
+        Parameters
+        ----------
+        materials : iterable of openmc.Material
+            All materials in the model (not just local). Must include all
+            depletable materials whose IDs appear in the HDF5 file.
+        microxs_file : path-like
+            Path to HDF5 file written by
+            :func:`~openmc.deplete.write_global_microxs_hdf5`.
+        chain_file : PathLike or Chain, optional
+            Path to the depletion chain XML file or instance of
+            openmc.deplete.Chain. Defaults to ``openmc.config['chain_file']``.
+        keff : 2-tuple of float, optional
+            keff eigenvalue and uncertainty from transport calculation.
+        normalization_mode : {"fission-q", "source-rate"}
+            How reaction rates should be calculated.
+        fission_q : dict, optional
+            Dictionary of nuclides and their fission Q values [eV].
+        prev_results : Results, optional
+            Results from a previous depletion calculation.
+        reduce_chain_level : int, optional
+            Depth of the search when reducing the depletion chain.
+        keep_isomeric_siblings : bool, optional
+            Whether to keep isomeric siblings. Defaults to True. No-op
+            without isomeric-branching metadata.
+        fission_yield_opts : dict, optional
+            Arguments for the FissionYieldHelper.
+        gendf_library : GENDFLibrary, optional
+            GENDF library for isomeric branching ratios.
+        mmap : bool, optional
+            Use memory-mapped sidecar for zero-copy XS access. Requires
+            ``.microxs.npy`` written with ``write_sidecar=True``.
+            Reduces per-rank RAM. Default ``False``.
+
+        Returns
+        -------
+        IndependentOperator
+
+        See Also
+        --------
+        write_global_microxs_hdf5 : Write the HDF5 file consumed here.
+        read_local_microxs_hdf5 : Low-level reader used internally.
+
+        """
+        # Fail fast on over-decomposition before any per-rank work: more ranks
+        # than materials leaves empty-slice ranks that KeyError mid-step and
+        # deadlock the rest. All ranks read the same file, so this check is
+        # deterministic and every rank raises together (no deadlock).
+        n_materials = _read_global_material_count(microxs_file)
+        if comm.size > n_materials:
+            raise ValueError(
+                f"MPI over-decomposition: {comm.size} ranks for {n_materials} "
+                f"materials in {microxs_file}. Use at most {n_materials} ranks "
+                f"for this file.")
+
+        # Reduce the chain over all materials, before they are filtered down
+        # to this rank's materials, so that every rank gets the same chain
+        if reduce_chain_level is not None:
+            init_nuclides = {name for mat in materials if mat.depletable
+                             for name, *_ in mat.nuclides}
+            chain_file = _get_chain(chain_file, fission_q).reduce(
+                init_nuclides, reduce_chain_level,
+                keep_isomeric_siblings=keep_isomeric_siblings)
+            reduce_chain_level = None
+
+        local_materials, local_fluxes, local_micros, metadata, mmap_ref = \
+            _load_local_microxs(materials, microxs_file, mmap=mmap)
+
+        op = cls(
+            local_materials,
+            local_fluxes,
+            local_micros,
+            chain_file=chain_file,
+            keff=keff,
+            normalization_mode=normalization_mode,
+            fission_q=fission_q,
+            prev_results=prev_results,
+            reduce_chain_level=reduce_chain_level,
+            keep_isomeric_siblings=keep_isomeric_siblings,
+            fission_yield_opts=fission_yield_opts,
+            gendf_library=gendf_library,
+            _prefiltered=True,
+            _precomputed_metadata=metadata,
+        )
+
+        op._microxs_mmap = mmap_ref  # prevent GC of memory-mapped array
+
+        return op
 
     @staticmethod
     def _consolidate_nuclides_to_material(nuclides, nuc_units, volume):
@@ -262,6 +508,29 @@ class IndependentOperator(OpenMCOperator):
                 new_res = res_obj.distribute(self.local_mats, mat_indexes)
                 self.prev_res.append(new_res)
 
+    def _setup_isomeric_branching(self):
+        """Delegates to :func:`openmc.deplete.gendf.operators._setup_independent_isomeric_branching`."""
+        _setup_independent_isomeric_branching(self)
+
+    def _get_burnable_mats(self):
+        """Override to use pre-computed metadata when materials are pre-filtered."""
+        if self._precomputed_metadata is not None:
+            meta = self._precomputed_metadata
+            self.heavy_metal = meta['heavy_metal']
+            self.name_list = meta['name_list']
+            # model_nuclides from local mats only (safe: _extract_number is local-only)
+            model_nuclides = set()
+            for mat in self.materials:
+                for nuc in mat.get_nuclides():
+                    if nuc in self.nuclides_with_data or self._decay_nucs:
+                        model_nuclides.add(nuc)
+            nuclides = list(self.chain.nuclide_dict)
+            for nuc in sorted(model_nuclides):
+                if nuc not in nuclides:
+                    nuclides.append(nuc)
+            return meta['burnable_mats'], meta['volume'], nuclides
+        return super()._get_burnable_mats()
+
     def _get_nuclides_with_data(self, cross_sections: list[MicroXS]) -> set[str]:
         """Finds nuclides with cross section data
 
@@ -276,6 +545,8 @@ class IndependentOperator(OpenMCOperator):
             Set of nuclide names that have cross section data
 
         """
+        if not cross_sections:
+            return set()
         return set(cross_sections[0].nuclides)
 
     class _IndependentRateHelper(ReactionRateHelper):
@@ -334,7 +605,7 @@ class IndependentOperator(OpenMCOperator):
             self._results_cache.fill(0.0)
 
             # Get flux and microscopic cross sections from operator
-            flux = self._op.fluxes[mat_index]
+            flux = self._op._flux_with_energy[mat_index][0]
             xs = self._op.cross_sections[mat_index]
 
             for i_nuc in nuc_index:
@@ -346,9 +617,12 @@ class IndependentOperator(OpenMCOperator):
                     if rx not in xs._index_rx:
                         continue
 
+                    # Get cross section data
+                    xs_data = xs[nuc, rx]
+
                     # Determine reaction rate by multiplying xs in [b] by flux
                     # in [n-cm/src] to give [(reactions/src)*b-cm/atom]
-                    self._results_cache[i_nuc, i_rx] = (xs[nuc, rx] * flux).sum()
+                    self._results_cache[i_nuc, i_rx] = (xs_data * flux).sum()
 
             return self._results_cache
 
@@ -420,26 +694,5 @@ class IndependentOperator(OpenMCOperator):
         return copy.deepcopy(op_result)
 
     def _update_materials(self):
-        """Updates material compositions in OpenMC on all processes."""
-
-        for rank in range(comm.size):
-            number_i = comm.bcast(self.number, root=rank)
-
-            for mat in number_i.materials:
-                nuclides = []
-                densities = []
-                for nuc in number_i.nuclides:
-                    if nuc in self.nuclides_with_data:
-                        val = 1.0e-24 * number_i.get_atom_density(mat, nuc)
-
-                        # If nuclide is zero, do not add to the problem.
-                        if val > 0.0:
-                            if self.round_number:
-                                val_magnitude = np.floor(np.log10(val))
-                                val_scaled = val / 10**val_magnitude
-                                val_round = round(val_scaled, 8)
-
-                                val = val_round * 10**val_magnitude
-
-                            nuclides.append(nuc)
-                            densities.append(val)
+        """Nothing to update: there is no transport model, and the integrator
+        already clips negative densities."""

@@ -420,6 +420,14 @@ class FissionYieldHelper(ABC):
     def __init__(self, chain_nuclides):
         self._chain_nuclides = {}
         self._constant_yields = defaultdict(dict)
+        # Store original chain order for sorting - CRITICAL for index mapping
+        # The chain order is based on atomic number (H1, H2, H3, ..., He3, He4, ...)
+        # which matches how CRAM solver returns concentrations
+        self._chain_nuclide_order = [nuc.name for nuc in chain_nuclides]
+        # Precomputed name -> index for O(1) sort-key lookups (avoids O(n^2)
+        # list.index scans in update_tally_nuclides on large chains)
+        self._chain_nuclide_index = {
+            name: i for i, name in enumerate(self._chain_nuclide_order)}
 
         # Get all nuclides with fission yield data
         for nuc in chain_nuclides:
@@ -500,10 +508,15 @@ class FissionYieldHelper(ABC):
             Union of nuclides that the
             :class:`openmc.deplete.abc.TransportOperator` says have non-zero
             densities at this stage and those that have yield data. Sorted by
-            nuclide name
+            chain index to preserve correct nuclide-to-value mapping.
 
         """
-        return sorted(self._chain_set & set(nuclides))
+        # Get intersection of nuclides with yield data and non-zero densities
+        overlap = self._chain_set & set(nuclides)
+        # CRITICAL: Sort by chain index, not alphabetically!
+        # Chain order matches how CRAM returns concentrations (by atomic number)
+        return sorted(overlap, key=lambda x: self._chain_nuclide_index.get(
+            x, len(self._chain_nuclide_index)))
 
     @classmethod
     def from_operator(cls, operator, **kwargs):
@@ -714,6 +727,8 @@ class Integrator(ABC):
                 raise ValueError(
                     f"Solver {solver} not understood. Expected 'cram48' or 'cram16'")
         else:
+            if substeps > 1:
+                warn("substeps is ignored when a custom solver is provided")
             self.solver = solver
 
     @property
@@ -755,7 +770,9 @@ class Integrator(ABC):
         start = time.time()
         results = deplete(
             self._solver, self.chain, n, rates, dt, i, matrix_func,
-            self.transfer_rates, self.external_source_rates, self.substeps)
+            self.transfer_rates, self.external_source_rates, self.substeps,
+            operator=self.operator)
+
 
         # Clip unphysical negative number densities
         for r in results:
@@ -900,7 +917,9 @@ class Integrator(ABC):
             final_step: bool = True,
             output: bool = True,
             path: PathLike = 'depletion_results.h5',
-            write_rates: bool = False
+            write_rates: bool = False,
+            hdf5_dtype: str = 'float64',
+            hdf5_compression: Optional[str] = None,
         ):
         """Perform the entire depletion process across all steps
 
@@ -924,10 +943,26 @@ class Integrator(ABC):
             each step. Defaults to ``False`` to reduce file size.
 
             .. versionadded:: 0.15.3
+        hdf5_dtype : str, optional
+            dtype for number and reaction rate datasets, float32 or float64.
+
+            .. versionadded:: 0.15.4
+        hdf5_compression : str, optional
+            Compression for number and reaction rate datasets.
+            Accepted values are 'gzip' and 'lzf'. Ignored with parallel HDF5.
+
+            .. versionadded:: 0.15.4
         """
         with change_directory(self.operator.output_dir):
             n = self.operator.initial_condition()
             t, self._i_res = self._get_start_data()
+
+            # Notify user if isomeric branching is enabled
+            if output and comm.rank == 0:
+                if (hasattr(self.operator, '_isomeric_branching') and
+                    self.operator._isomeric_branching and
+                    any(bool(d) for d in self.operator._isomeric_branching)):
+                    print("[openmc.deplete] Depletion is using Isomeric Branching")
 
             for i, (dt, source_rate) in enumerate(self):
                 if output and comm.rank == 0:
@@ -949,7 +984,9 @@ class Integrator(ABC):
                     proc_time,
                     write_rates=write_rates,
                     keff_search_root=keff_search_root,
-                    path=path
+                    path=path,
+                    hdf5_dtype=hdf5_dtype,
+                    hdf5_compression=hdf5_compression,
                 )
 
                 # Update for next step
@@ -977,7 +1014,9 @@ class Integrator(ABC):
                 proc_time,
                 write_rates=write_rates,
                 keff_search_root=keff_search_root,
-                path=path
+                path=path,
+                hdf5_dtype=hdf5_dtype,
+                hdf5_compression=hdf5_compression,
             )
             self.operator.write_bos_data(len(self) + self._i_res)
 
@@ -1368,7 +1407,9 @@ class SIIntegrator(Integrator):
         self,
         output: bool = True,
         path: PathLike = "depletion_results.h5",
-        write_rates: bool = False
+        write_rates: bool = False,
+        hdf5_dtype: str = 'float64',
+        hdf5_compression: str = None,
     ):
         """Perform the entire depletion process across all steps
 
@@ -1385,6 +1426,15 @@ class SIIntegrator(Integrator):
             each step. Defaults to ``False`` to reduce file size.
 
             .. versionadded:: 0.15.3
+        hdf5_dtype : str, optional
+            dtype for number and reaction rate datasets, float32 or float64.
+
+            .. versionadded:: 0.15.4
+        hdf5_compression : str, optional
+            Compression for number and reaction rate datasets.
+            Accepted values are 'gzip' and 'lzf'. Ignored with parallel HDF5.
+
+            .. versionadded:: 0.15.4
         """
         with change_directory(self.operator.output_dir):
             n = self.operator.initial_condition()
@@ -1412,7 +1462,9 @@ class SIIntegrator(Integrator):
                     self._i_res + i,
                     proc_time,
                     write_rates=write_rates,
-                    path=path
+                    path=path,
+                    hdf5_dtype=hdf5_dtype,
+                    hdf5_compression=hdf5_compression,
                 )
 
                 # Update for next step
@@ -1430,7 +1482,9 @@ class SIIntegrator(Integrator):
                 self._i_res + len(self),
                 proc_time,
                 write_rates=write_rates,
-                path=path
+                path=path,
+                hdf5_dtype=hdf5_dtype,
+                hdf5_compression=hdf5_compression,
             )
             self.operator.write_bos_data(self._i_res + len(self))
 

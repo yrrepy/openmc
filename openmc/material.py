@@ -1211,7 +1211,8 @@ class Material(IDManagerMixin):
                     enrichment: float | None = None,
                     enrichment_target: str | None = None,
                     enrichment_type: str | None = None,
-                    cross_sections: str | None = None):
+                    cross_sections: str | None = None,
+                    gendf_library=None):
         """Add an element to the material by expanding it into isotopes.
 
         Parameters
@@ -1240,6 +1241,12 @@ class Material(IDManagerMixin):
             .. versionadded:: 0.12
         cross_sections : str, optional
             Location of cross_sections.xml file.
+        gendf_library : openmc.deplete.GENDFLibrary, optional
+            GENDF library to use for nuclide availability check. If provided,
+            takes priority over cross_sections. This is important for GENDF-based
+            activation workflows where the GENDF library may have different
+            nuclide coverage than the HDF5 library (e.g., Ta180_m1 in GENDF but
+            not in HDF5).
 
         Notes
         -----
@@ -1331,7 +1338,8 @@ class Material(IDManagerMixin):
                                       enrichment,
                                       enrichment_target,
                                       enrichment_type,
-                                      cross_sections):
+                                      cross_sections,
+                                      gendf_library):
             self.add_nuclide(*nuclide)
 
     def add_elements_from_formula(self, formula: str, percent_type: str = 'ao',
@@ -2638,27 +2646,38 @@ class Materials(cv.CheckedList):
         chain = _get_chain(chain_file)
 
         # Create MicroXS objects for all materials
-        micros = []
+        micros = [None] * len(self)
         fluxes = []
 
         with openmc.lib.TemporarySession():
-            for material, flux, energy in zip(
+            # Group by (energy, temperature) so the table is built once per group
+            groups = {}
+            for i, (material, flux, energy) in enumerate(zip(
                 self, multigroup_fluxes, energy_group_structures
-            ):
+            )):
                 if material.volume is None:
                     raise ValueError(
                         f"Material {material.id} has no volume; cannot deplete"
                     )
+                fluxes.append(material.volume)
                 temperature = material.temperature or 293.6
-                micro_xs = openmc.deplete.MicroXS.from_multigroup_flux(
+                key = (energy if isinstance(energy, str)
+                       else np.asarray(energy, dtype=float).tobytes())
+                groups.setdefault((key, temperature), (energy, []))[1].append(
+                    (i, flux))
+
+            # Collapse each group's fluxes against a single shared table
+            for (_, temperature), (energy, members) in groups.items():
+                indices, group_fluxes = zip(*members)
+                micros_grp = openmc.deplete.MicroXS.from_multigroup_flux(
                     energies=energy,
-                    multigroup_flux=flux,
+                    multigroup_flux=group_fluxes,
                     chain_file=chain,
                     temperature=temperature,
                     reactions=reactions,
                 )
-                micros.append(micro_xs)
-                fluxes.append(material.volume)
+                for i, micro in zip(indices, micros_grp):
+                    micros[i] = micro
 
         # Create a single operator for all materials
         operator = openmc.deplete.IndependentOperator(

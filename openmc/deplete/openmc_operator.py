@@ -52,6 +52,17 @@ class OpenMCOperator(TransportOperator):
     reduce_chain_level : int, optional
         Depth of the search when reducing the depletion chain. The default
         value of ``None`` implies no limit on the depth.
+    keep_isomeric_siblings : bool, optional
+        Whether to keep all isomeric state siblings together during chain
+        reduction. Only takes effect when the chain carries isomeric-branching
+        metadata; with an official chain that has none, this flag is a no-op and
+        reduction matches upstream.
+
+        - True (default): Always keep all isomeric siblings (ground +
+          metastables) when any state is reachable. Required for correct
+          isomeric branching calculations. May increase chain size by 10-30%.
+        - False: Original behavior. Isomeric states treated independently.
+          May cause isomeric branching failures with partial exclusions.
 
     diff_volume_method : str
         Specifies how the volumes of the new materials should be found. Default
@@ -77,6 +88,8 @@ class OpenMCOperator(TransportOperator):
         Total number of atoms in simulation.
     nuclides_with_data : set of str
         A set listing all unique nuclides available from cross_sections.xml.
+        This is the transport data set: it decides which nuclides reach the
+        transport model, and by default which ones can receive a reaction rate.
     chain : openmc.deplete.Chain
         The depletion chain information necessary to form matrices and tallies.
     reaction_rates : openmc.deplete.ReactionRates
@@ -103,7 +116,8 @@ class OpenMCOperator(TransportOperator):
             diff_volume_method='divide equally',
             fission_q=None,
             helper_kwargs=None,
-            reduce_chain_level=None):
+            reduce_chain_level=None,
+            keep_isomeric_siblings=True):
 
         # If chain file was not specified, try to get it from global config
         if chain_file is None:
@@ -135,7 +149,8 @@ class OpenMCOperator(TransportOperator):
                 for name, _dens_percent, _dens_type in material.nuclides:
                     init_nuclides.add(name)
 
-            self.chain = self.chain.reduce(init_nuclides, reduce_chain_level)
+            self.chain = self.chain.reduce(init_nuclides, reduce_chain_level,
+                                          keep_isomeric_siblings=keep_isomeric_siblings)
 
         if diff_burnable_mats:
             self._differentiate_burnable_mats()
@@ -147,13 +162,17 @@ class OpenMCOperator(TransportOperator):
         self.nuclides_with_data = self._get_nuclides_with_data(
             self.cross_sections)
 
+        # Nuclides that can be given a reaction rate. Only a mode whose rates
+        # come from somewhere other than the transport data widens this.
+        self._rate_nuclides_with_data = self._get_rate_nuclides_with_data()
+
         # Select nuclides with data that are also in the chain
         self._burnable_nucs = [nuc.name for nuc in self.chain.nuclides
-                               if nuc.name in self.nuclides_with_data]
+                               if nuc.name in self._rate_nuclides_with_data]
 
         # Select nuclides without data that are also in the chain
         self._decay_nucs = [nuc.name for nuc in self.chain.nuclides
-                            if nuc.name not in self.nuclides_with_data]
+                            if nuc.name not in self._rate_nuclides_with_data]
 
         self.burnable_mats, volumes, all_nuclides = self._get_burnable_mats()
         self.local_mats = _distribute(self.burnable_mats)
@@ -171,8 +190,10 @@ class OpenMCOperator(TransportOperator):
                              self.prev_res)
 
         # Create reaction rates array
+        dtype = getattr(self, '_depletion_dtype', None)
         self.reaction_rates = ReactionRates(
-            self.local_mats, self._burnable_nucs, self.chain.reactions)
+            self.local_mats, self._burnable_nucs, self.chain.reactions,
+            dtype=dtype)
 
         self._get_helper_classes(helper_kwargs)
 
@@ -230,7 +251,14 @@ class OpenMCOperator(TransportOperator):
 
         # Sort the sets
         burnable_mats = sorted(burnable_mats, key=lambda x: int(x[0]))
-        model_nuclides = sorted(model_nuclides)
+        # Chain order is already guaranteed below by seeding ``nuclides`` with
+        # ``chain.nuclide_dict``; this sort only fixes the order in which any
+        # trailing non-chain nuclides are appended. Break ties on the name so
+        # that order is deterministic (alphabetical), not hash-randomized.
+        chain_index = {n: i for i, n in enumerate(self.chain.nuclide_dict)}
+        model_nuclides = sorted(
+            model_nuclides,
+            key=lambda x: (chain_index.get(x, float('inf')), x))
 
         # Store material names for later use
         burnable_mats, self.name_list = zip(*burnable_mats)
@@ -250,6 +278,18 @@ class OpenMCOperator(TransportOperator):
     def _get_nuclides_with_data(self, cross_sections):
         """Find nuclides with cross section data."""
 
+    def _get_rate_nuclides_with_data(self):
+        """Nuclides that can receive a reaction rate
+
+        Returns
+        -------
+        set of str
+            Nuclides that can receive a reaction rate; the transport data set
+            by default.
+
+        """
+        return self.nuclides_with_data
+
     def _extract_number(self, local_mats, volume, all_nuclides, prev_res=None):
         """Construct AtomNumber using geometry
 
@@ -265,7 +305,9 @@ class OpenMCOperator(TransportOperator):
             Results from a previous depletion calculation
 
         """
-        self.number = AtomNumber(local_mats, all_nuclides, volume, len(self.chain))
+        dtype = getattr(self, '_depletion_dtype', None)
+        self.number = AtomNumber(local_mats, all_nuclides, volume,
+                                 len(self.chain), dtype=dtype)
 
         # Now extract and store the number densities
         # From the geometry if no previous depletion results
@@ -386,7 +428,10 @@ class OpenMCOperator(TransportOperator):
         nuclides = self._get_reaction_nuclides()
         self._rate_helper.nuclides = nuclides
         self._normalization_helper.nuclides = nuclides
-        self._yield_helper.update_tally_nuclides(nuclides)
+        # The yield helper builds an ``openmc.lib`` tally, so it only ever sees
+        # nuclides that carry continuous-energy data.
+        self._yield_helper.update_tally_nuclides(
+            [nuc for nuc in nuclides if nuc in self.nuclides_with_data])
 
     @abstractmethod
     def _update_materials(self):
@@ -426,7 +471,7 @@ class OpenMCOperator(TransportOperator):
         # Create the set of all nuclides in the decay chain in materials marked
         # for burning in which the number density is greater than zero.
         for nuc in self.number.nuclides:
-            if nuc in self.nuclides_with_data:
+            if nuc in self._rate_nuclides_with_data:
                 nuc_set.add(nuc)
 
         # Communicate which nuclides have nonzeros to rank 0
@@ -490,6 +535,12 @@ class OpenMCOperator(TransportOperator):
 
         fission_ind = rates.index_rx.get("fission")
 
+        # A rate per source particle and atom can be below the float32 range
+        # (1.2e-38). Arrays narrower than float64 hold it without the 1e-24
+        # [cm^2/b], which is applied below together with the source rate.
+        # The float64 arithmetic is not changed.
+        narrow = rates.dtype.itemsize < 8
+
         # Reset the cached material reaction rates tallies
         self._rate_helper.reset_tally_means()
 
@@ -514,17 +565,23 @@ class OpenMCOperator(TransportOperator):
             fission_yields.append(self._yield_helper.weighted_yields(i))
 
             # Accumulate energy from fission
-            volume_b_cm = 1e24 * self.number.get_mat_volume(mat)
+            volume = self.number.get_mat_volume(mat)
+            volume_b_cm = 1e24 * volume
             if fission_ind is not None:
                 atom_per_bcm = number / volume_b_cm
                 fission_rates = tally_rates[:, fission_ind] * atom_per_bcm
                 self._normalization_helper.update(fission_rates)
 
-            # Divide by [b-cm] to get [(reactions/src)/atom]
-            rates[i] = tally_rates / volume_b_cm
+            if narrow:
+                # Divide by [cm^3] to get [(reactions/src)*(b/cm^2)/atom]
+                rates[i] = tally_rates / volume
+            else:
+                # Divide by [b-cm] to get [(reactions/src)/atom]
+                rates[i] = tally_rates / volume_b_cm
 
         # Scale reaction rates to obtain units of [(reactions/sec)/atom]
-        rates *= self._normalization_helper.factor(source_rate)
+        factor = self._normalization_helper.factor(source_rate)
+        rates *= factor * 1e-24 if narrow else factor
 
         # Store new fission yields on the chain
         self.chain.fission_yields = fission_yields

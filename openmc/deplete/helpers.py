@@ -8,8 +8,9 @@ from copy import deepcopy
 from itertools import product
 from numbers import Real
 import sys
+import warnings
 
-from numpy import dot, zeros, newaxis, asarray
+from numpy import dot, zeros, newaxis, asarray, ix_
 
 from openmc.mpi import comm
 from openmc.checkvalue import check_type, check_greater_than
@@ -21,10 +22,11 @@ from .abc import (
     ReactionRateHelper, NormalizationHelper, FissionYieldHelper)
 
 __all__ = (
-    "DirectReactionRateHelper", "ChainFissionHelper", "EnergyScoreHelper"
-    "SourceRateHelper", "TalliedFissionYieldHelper",
+    "DirectReactionRateHelper", "DirectWithFluxHelper", "ChainFissionHelper",
+    "EnergyScoreHelper", "SourceRateHelper", "TalliedFissionYieldHelper",
     "ConstantFissionYieldHelper", "FissionYieldCutoffHelper",
-    "AveragedFissionYieldHelper", "FluxCollapseHelper")
+    "AveragedFissionYieldHelper", "FluxCollapseHelper",
+    "GENDFFluxCollapseHelper", "IsomericBranchingHelper")
 
 
 class TalliedFissionYieldHelper(FissionYieldHelper):
@@ -223,7 +225,58 @@ class DirectReactionRateHelper(ReactionRateHelper):
         return self._results_cache
 
 
-class FluxCollapseHelper(ReactionRateHelper):
+class _GENDFMT4FallbackMixin:
+    """Fill the (n,n') column by collapsing the tallied flux with GENDF MT=4.
+
+    Continuous-energy HDF5 libraries typically carry only the partial
+    inelastic reactions (MT=51-91), so direct (n,n') tallies are silently
+    zero. When enabled, the lumped GENDF MT=4 cross section is collapsed
+    with the helper's own flux tally instead. Requires the flux tally to
+    use the GENDF library's group structure.
+    """
+
+    def _init_mt4_fallback(self, gendf_library, enabled):
+        self._mt4_gendf = gendf_library if enabled else None
+        self._mt4_map = None
+        self._mt4_nuclides = None
+        self._mt4_msg_shown = False
+
+    def _build_mt4_map(self):
+        """Map nuclide -> GENDF MT=4 group XS for the current nuclide set."""
+        available = self._mt4_gendf.available_nuclides_set()
+        self._mt4_map = {}
+        for name in self.nuclides:
+            if name in available:
+                xs = self._mt4_gendf.get_all_xs(name, mts=[4])
+                if 4 in xs:
+                    self._mt4_map[name] = xs[4]
+        self._mt4_nuclides = list(self.nuclides)
+        if not self._mt4_msg_shown and comm.rank == 0:
+            print(f" (n,n') reaction rates computed from GENDF MT=4 flux "
+                  f"collapse (not CE transport tallies) for "
+                  f"{len(self._mt4_map)} nuclides")
+        self._mt4_msg_shown = True
+
+    def _apply_mt4_fallback(self, rates, mat_index, nuc_index, react_index):
+        """Override the (n,n') column of ``rates`` for one material."""
+        if self._mt4_gendf is None:
+            return
+        try:
+            i_score = self._scores.index("(n,n')")
+        except ValueError:
+            return
+        if self._mt4_nuclides != self.nuclides:
+            self._build_mt4_map()
+
+        i_rx = react_index[i_score]
+        flux = self.get_flux_spectrum(mat_index)
+        for name, i_nuc in zip(self.nuclides, nuc_index):
+            sigma4 = self._mt4_map.get(name)
+            if sigma4 is not None:
+                rates[i_nuc, i_rx] = sigma4 @ flux
+
+
+class FluxCollapseHelper(_GENDFMT4FallbackMixin, ReactionRateHelper):
     """Class that generates one-group reaction rates using multigroup flux
 
     This class generates a multigroup flux tally that is used afterward to
@@ -234,6 +287,10 @@ class FluxCollapseHelper(ReactionRateHelper):
     fission reactions.
 
     .. versionadded:: 0.12.1
+
+    .. versionchanged:: 0.15.4
+        Flux-collapsed rates reuse a group cross section table built once per
+        material temperature instead of collapsing each pair every step.
 
     Parameters
     ----------
@@ -249,21 +306,38 @@ class FluxCollapseHelper(ReactionRateHelper):
     nuclides : iterable of str
         Nuclides for which some reaction rates should be directly tallied. If
         None, then ``reactions`` will be used for all nuclides.
+    gendf_library : openmc.deplete.gendf.GENDFLibrary, optional
+        GENDF library used for the (n,n') MT=4 fallback
+    gendf_mt4_fallback : bool, optional
+        Whether to fill the (n,n') column by collapsing the tallied flux
+        with GENDF MT=4 cross sections. Requires ``energies`` to match the
+        GENDF library's group structure. Default is False.
 
     Attributes
     ----------
     nuclides : list of str
         All nuclides with desired reaction rates.
 
+    Notes
+    -----
+    One group cross section table is cached per distinct material temperature,
+    which suits a handful of temperatures but not hundreds of distinct ones.
+
     """
-    def __init__(self, n_nucs, n_reacts, energies, reactions=None, nuclides=None):
+    def __init__(self, n_nucs, n_reacts, energies, reactions=None, nuclides=None,
+                 gendf_library=None, gendf_mt4_fallback=False):
         super().__init__(n_nucs, n_reacts)
         self._energies = asarray(energies)
+        self._xs_tables = {}  # group XS tables cached by temperature
         self._reactions_direct = list(reactions) if reactions is not None else []
         self._nuclides_direct = list(nuclides) if nuclides is not None else None
+        self._init_mt4_fallback(gendf_library, gendf_mt4_fallback)
 
     @ReactionRateHelper.nuclides.setter
     def nuclides(self, nuclides):
+        # Invalidate cached tables when the nuclide set changes (rare)
+        if nuclides != self._nuclides:
+            self._xs_tables = {}
         ReactionRateHelper.nuclides.fset(self, nuclides)
         if self._reactions_direct and self._nuclides_direct is None:
             self._rate_tally.nuclides = nuclides
@@ -337,6 +411,27 @@ class FluxCollapseHelper(ReactionRateHelper):
             self._flux_tally_means_cache = self._flux_tally.mean
         return self._flux_tally_means_cache
 
+    @property
+    def energies(self):
+        """Energy group boundaries in [eV]."""
+        return self._energies
+
+    def get_flux_spectrum(self, mat_index):
+        """Get flux spectrum for a specific material.
+
+        Parameters
+        ----------
+        mat_index : int
+            Index of the material
+
+        Returns
+        -------
+        numpy.ndarray
+            Flux spectrum with shape (n_groups,)
+        """
+        shape = (len(self._materials), len(self._energies) - 1)
+        return self.flux_tally_means.reshape(shape)[mat_index]
+
     def reset_tally_means(self):
         """Reset the cached mean rate and flux tallies.
         .. note::
@@ -346,6 +441,16 @@ class FluxCollapseHelper(ReactionRateHelper):
         self._flux_tally_means_cache = None
         if self._reactions_direct:
             self._rate_tally_means_cache = None
+
+    def _table(self, temperature):
+        """Return the cached group cross section table for a temperature."""
+        if temperature not in self._xs_tables:
+            # Lazy import avoids the microxs -> coupled_operator -> helpers cycle
+            from .microxs import _build_xs_table_ce
+            self._xs_tables[temperature] = _build_xs_table_ce(
+                self.nuclides, self._scores, self._energies, temperature,
+                set(self.nuclides))
+        return self._xs_tables[temperature]
 
     def get_material_rates(self, mat_index, nuc_index, react_index):
         """Return an array of reaction rates for a material
@@ -370,9 +475,7 @@ class FluxCollapseHelper(ReactionRateHelper):
         self._results_cache.fill(0.0)
 
         # Get flux for specified material
-        shape = (len(self._materials), len(self._energies) - 1)
-        mean_value = self.flux_tally_means.reshape(shape)
-        flux = mean_value[mat_index]
+        flux = self.get_flux_spectrum(mat_index)
 
         # Get direct reaction rates
         if self._reactions_direct:
@@ -384,20 +487,19 @@ class FluxCollapseHelper(ReactionRateHelper):
 
         mat = self._materials[mat_index]
 
-        for name, i_nuc in zip(self.nuclides, nuc_index):
-            for mt, score, i_rx in zip(self._mts, self._scores, react_index):
-                if score in self._reactions_direct and name in nuclides_direct:
-                    # Get reaction rate from tally
-                    i_rx_direct = direct_rx_index[score]
-                    i_nuc_direct = direct_nuc_index[name]
-                    self._results_cache[i_nuc, i_rx] = rx_rates[i_nuc_direct, i_rx_direct]
-                else:
-                    # Use flux to collapse reaction rate (per N)
-                    nuc = openmc.lib.nuclides[name]
-                    rate_per_nuc = nuc.collapse_rate(
-                        mt, mat.temperature, self._energies, flux)
+        # One matvec gives all flux-mode rates, in (nuclides, scores) order
+        self._results_cache[ix_(nuc_index, react_index)] = \
+            self._table(mat.temperature).collapse(flux)
 
-                    self._results_cache[i_nuc, i_rx] = rate_per_nuc
+        # Overwrite the (nuclide, reaction) pairs tallied directly
+        for name, i_nuc in zip(self.nuclides, nuc_index):
+            for score, i_rx in zip(self._scores, react_index):
+                if score in self._reactions_direct and name in nuclides_direct:
+                    self._results_cache[i_nuc, i_rx] = rx_rates[
+                        direct_nuc_index[name], direct_rx_index[score]]
+
+        self._apply_mt4_fallback(
+            self._results_cache, mat_index, nuc_index, react_index)
 
         return self._results_cache
 
@@ -1019,3 +1121,42 @@ class AveragedFissionYieldHelper(TalliedFissionYieldHelper):
         AveragedFissionYieldHelper
         """
         return cls(operator.chain.nuclides)
+
+
+# Dedup store for once-per-key isomeric-normalization warnings
+_WARNED_ISOMERIC_NORMALIZE: set = set()
+
+
+def _warn_isomeric_normalize(key, message):
+    """Emit an isomeric-normalization UserWarning once per key."""
+    if key not in _WARNED_ISOMERIC_NORMALIZE:
+        _WARNED_ISOMERIC_NORMALIZE.add(key)
+        warnings.warn(message, UserWarning)
+
+
+# Dedup store for once-per-key weighted-XS data-integrity warnings
+_WARNED_WEIGHTED_XS: set = set()
+
+
+def _warn_weighted_xs(key, message):
+    """Emit a weighted-XS data-integrity UserWarning once per key."""
+    if key not in _WARNED_WEIGHTED_XS:
+        _WARNED_WEIGHTED_XS.add(key)
+        warnings.warn(message, UserWarning)
+
+
+# ---------------------------------------------------------------------------
+# The GENDF helper classes live in ``openmc.deplete.gendf.helpers``, which
+# imports from this module, so they are resolved lazily through ``__getattr__``
+# (a module-level import would cycle).
+# ---------------------------------------------------------------------------
+_GENDF_HELPERS = (
+    'DirectWithFluxHelper', 'GENDFFluxCollapseHelper', 'IsomericBranchingHelper')
+
+
+def __getattr__(name):
+    """Resolve the GENDF helper classes without importing them eagerly."""
+    if name in _GENDF_HELPERS:
+        from .gendf import helpers as gendf_helpers
+        return getattr(gendf_helpers, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

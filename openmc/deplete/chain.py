@@ -19,11 +19,11 @@ from typing import List
 import lxml.etree as ET
 
 from openmc.checkvalue import check_type, check_length, check_greater_than, PathLike
+from .._sparse_compat import csc_array, dok_array
 from openmc.data import gnds_name, zam
 from openmc.exceptions import DataError
-from .nuclide import FissionYieldDistribution, Nuclide
+from .nuclide import FissionYieldDistribution, Nuclide, _ISOMER_SUFFIX
 from .._xml import get_text
-from .._sparse_compat import csc_array, dok_array
 import openmc.data
 
 
@@ -31,6 +31,7 @@ import openmc.data
 ReactionInfo = namedtuple('ReactionInfo', ('mts', 'secondaries'))
 
 REACTIONS = {
+    "(n,n')": ReactionInfo({4}, ()),  # Inelastic scattering (same Z, A)
     '(n,2nd)': ReactionInfo({11}, ('H2',)),
     '(n,2n)': ReactionInfo(set(chain([16], range(875, 892))), ()),
     '(n,3n)': ReactionInfo({17}, ()),
@@ -118,6 +119,43 @@ REACTIONS = {
 }
 
 __all__ = ["Chain", "REACTIONS"]
+
+# Matches a trailing metastable state qualifier, e.g. the '_m1' in the
+# nuclide name 'Am242_m1' or in the product-qualified reaction type
+# '(n,gamma)_m1'. Used by :func:`_strip_metastable_suffix`.
+_METASTABLE_SUFFIX = re.compile(r'_m\d+$')
+
+
+def _strip_metastable_suffix(name):
+    """Strip a trailing metastable ``_m<digits>`` qualifier from a string.
+
+    Serves both nuclide names (e.g. ``'Am242_m1'`` -> ``'Am242'``) and
+    product-qualified reaction-type strings (e.g. ``'(n,gamma)_m1'`` ->
+    ``'(n,gamma)'``). Strings without such a suffix are returned unchanged.
+    """
+    return _METASTABLE_SUFFIX.sub('', name)
+
+
+def _load_isomeric_branching_targets(root):
+    """Delegates to :func:`openmc.deplete.gendf.chain_io._load_isomeric_branching_targets`."""
+    from .gendf.chain_io import _load_isomeric_branching_targets as _impl
+
+    return _impl(root)
+
+
+def _write_embedded_yields(reaction_elem, data):
+    """Delegates to :func:`openmc.deplete.gendf.chain_io._write_embedded_yields`."""
+    from .gendf.chain_io import _write_embedded_yields as _impl
+
+    return _impl(reaction_elem, data)
+
+
+def _write_isomeric_branching_targets(root_elem, targets_data, lfs_data=None,
+                                      q_data=None, embedded_data=None):
+    """Delegates to :func:`openmc.deplete.gendf.chain_io._write_isomeric_branching_targets`."""
+    from .gendf.chain_io import _write_isomeric_branching_targets as _impl
+
+    return _impl(root_elem, targets_data, lfs_data, q_data, embedded_data)
 
 
 def replace_missing(product, decay_data):
@@ -270,6 +308,16 @@ class Chain:
         self.nuclide_dict = {}
         self._fission_yields = None
         self._decay_matrix = None
+        self.isomeric_branching_targets = None
+        self.isomeric_branching_lfs = None
+        self.isomeric_branching_q = None
+        self.isomeric_branching_embedded = None
+        self.reduce_pruned_targets = None
+        # Unknown attributes on the <depletion_chain> root element, preserved
+        # verbatim across from_xml -> export_to_xml (e.g. the PENDF provenance
+        # stamp the chain patcher writes). Empty for a vanilla chain, so nothing
+        # extra is emitted and the output stays byte-identical.
+        self.root_attrs: dict = {}
 
     def __contains__(self, nuclide):
         return nuclide in self.nuclide_dict
@@ -557,27 +605,64 @@ class Chain:
         # Load XML tree
         root = ET.parse(str(filename))
 
+        # Preserve any attributes on the <depletion_chain> root element (e.g.
+        # the PENDF provenance stamp) so export_to_xml can re-emit them.
+        chain.root_attrs = dict(root.getroot().attrib)
+
         for i, nuclide_elem in enumerate(root.findall('nuclide')):
             this_q = fission_q.get(get_text(nuclide_elem, "name"))
 
             nuc = Nuclide.from_xml(nuclide_elem, root, this_q)
             chain.add_nuclide(nuc)
 
+
+        # Load isomeric branching data if present
+        chain.isomeric_branching_targets, chain.isomeric_branching_lfs, \
+            chain.isomeric_branching_q, chain.isomeric_branching_embedded = \
+            _load_isomeric_branching_targets(root)
+
+        # Pre-compute isomeric families cache for faster reduction operations
+        chain._build_isomeric_families_cache()
+
         return chain
 
     def export_to_xml(self, filename):
         """Writes a depletion chain XML file.
 
+        This method exports the complete depletion chain to XML format,
+        including all nuclides, reactions, decay modes, fission yields,
+        and energy-dependent isomeric branching data (if present).
+
+        .. versionadded:: 0.15.3
+            Isomeric branching data is now included in exported XML files.
+            Flag-only branching (targets, ``gendf_lfs``, per-pathway Q)
+            round-trips exactly, while embedded energy-dependent ratios
+            round-trip to 7 significant figures (``%.6e``).
+
         Parameters
         ----------
         filename : str
             The path to the depletion chain XML file.
-
         """
 
         root_elem = ET.Element('depletion_chain')
+        # Re-emit any preserved root attributes (e.g. the PENDF provenance
+        # stamp). A vanilla chain carries none, so nothing is emitted here.
+        for key, value in getattr(self, 'root_attrs', {}).items():
+            root_elem.set(key, str(value))
         for nuclide in self.nuclides:
             root_elem.append(nuclide.to_xml_element())
+
+        # Write isomeric branching data if present. Flags (targets + gendf_lfs)
+        # round-trip exactly; embedded energy-dependent ratios round-trip to 7
+        # significant figures (%.6e).
+        if (self.isomeric_branching_targets is not None
+                or self.isomeric_branching_embedded is not None):
+            _write_isomeric_branching_targets(root_elem,
+                                              self.isomeric_branching_targets,
+                                              self.isomeric_branching_lfs,
+                                              self.isomeric_branching_q,
+                                              self.isomeric_branching_embedded)
 
         tree = ET.ElementTree(root_elem)
         tree.write(str(filename), encoding='utf-8', pretty_print=True)
@@ -659,7 +744,7 @@ class Chain:
             self._decay_matrix = csc_array((vals, (rows, cols)), shape=(n, n))
         return self._decay_matrix
 
-    def form_rxn_matrix(self, rates, fission_yields=None):
+    def form_rxn_matrix(self, rates, fission_yields=None, isomeric_branching=None):
         """Form the reaction-rate portion of the transmutation matrix.
 
         Builds only the terms that depend on reaction rates: transmutation
@@ -675,6 +760,9 @@ class Chain:
             to be of the form ``{parent : {product : f_yield}}``
             with string nuclide names for ``parent`` and ``product``,
             and ``f_yield`` as the respective fission yield
+        isomeric_branching : dict, optional
+            Isomeric branching ratios to use. Expected to be of the form
+            ``{parent: {reaction: {target: branching_ratio}}}``
 
         Returns
         -------
@@ -686,6 +774,7 @@ class Chain:
         :attr:`decay_matrix`, :meth:`form_matrix`
         """
         reactions = set()
+        iso_applied = set()
         n = len(self)
 
         # Accumulate indices/values and then create the matrix at the end to
@@ -703,6 +792,7 @@ class Chain:
         # Save local variables to avoid attribute lookups in loop
         index_nuc = rates.index_nuc
         index_rx = rates.index_rx
+        iso_branching = isomeric_branching or {}
 
         for i, nuc in enumerate(self.nuclides):
             if nuc.name not in index_nuc:
@@ -710,8 +800,12 @@ class Chain:
 
             nuc_ind = index_nuc[nuc.name]
             nuc_rates = rates[nuc_ind, :]
+            nuc_iso = iso_branching.get(nuc.name, {})
 
-            for r_type, target, _, br in nuc.reactions:
+            for rx in nuc.reactions:
+                r_type = rx.type
+                target = rx.target
+                br = rx.branching_ratio
                 r_id = index_rx[r_type]
                 path_rate = nuc_rates[r_id]
 
@@ -725,13 +819,64 @@ class Chain:
                 # Gain term; allow for total annihilation for debug purposes
                 if r_type != 'fission':
                     if target is not None and path_rate != 0.0:
-                        k = self.nuclide_dict[target]
-                        setval(k, i, path_rate * br)
-
+                        # Isomeric branching only with a usable distribution;
+                        # empty/all-zero/NaN dicts fall to the static target
+                        iso_dist = nuc_iso.get(r_type)
+                        if iso_dist and any(math.isfinite(v) and v > 0.0
+                                            for v in iso_dist.values()):
+                            # The distribution replaces the chain's static
+                            # split for ALL same-type entries -- apply it once
+                            # per reaction type (mirrors the loss-term guard)
+                            # so multi-entry branched reactions (e.g. official
+                            # chains with ground + metastable entries) do not
+                            # double-count production
+                            if r_type not in iso_applied:
+                                iso_applied.add(r_type)
+                                # Apply isomeric branching with strict validation
+                                # br from isomeric data represents the complete branching
+                                # distribution (sums to 1.0)
+                                total_ratio = 0.0
+                                missing_targets = []
+                                for iso_target, iso_br in iso_dist.items():
+                                    # Validate ratio value (guard against NaN/Inf from data corruption)
+                                    if not math.isfinite(iso_br):
+                                        warn(f"Invalid isomeric branching ratio for {nuc.name} {r_type} -> "
+                                             f"{iso_target}: {iso_br}. Treating as 0.0.")
+                                        iso_br = 0.0
+                                    if iso_target not in self.nuclide_dict:
+                                        # Critical error - missing target will cause mass conservation violation
+                                        missing_targets.append(iso_target)
+                                    else:
+                                        k = self.nuclide_dict[iso_target]
+                                        setval(k, i, path_rate * iso_br)
+                                        total_ratio += iso_br
+                                # Raise error if any targets are missing
+                                if missing_targets:
+                                    raise KeyError(
+                                        f"Isomeric branching for {nuc.name} {r_type} references "
+                                        f"target(s) not in chain: {missing_targets}. "
+                                        f"This would cause mass conservation violations. "
+                                        f"Check chain file or isomeric branching data.")
+                                # Verify branching ratios sum to approximately 1.0
+                                if total_ratio > 0.0 and not (0.98 <= total_ratio <= 1.02):
+                                    warn(f"Isomeric branching ratios for {nuc.name} {r_type} "
+                                         f"sum to {total_ratio:.4f}, not 1.0. This may indicate "
+                                         f"incomplete or incorrect branching data.")
+                        else:
+                            if iso_dist is not None:
+                                warn(f"Isomeric branching for {nuc.name} "
+                                     f"{r_type} has no usable (finite, "
+                                     f"positive) ratios; using the chain's "
+                                     f"static target.")
+                            # Original single target
+                            k = self.nuclide_dict[target]
+                            setval(k, i, path_rate * br)
                     # Determine light nuclide production, e.g., (n,d) should
-                    # produce H2
+                    # produce H2. Product-qualified types ((n,gamma)_m1)
+                    # share their base type's secondaries.
                     if path_rate != 0.0:
-                        light_nucs = REACTIONS[r_type].secondaries
+                        base_type = _strip_metastable_suffix(r_type)
+                        light_nucs = REACTIONS[base_type].secondaries
                         for light_nuc in light_nucs:
                             k = self.nuclide_dict.get(light_nuc)
                             if k is not None:
@@ -745,10 +890,11 @@ class Chain:
                             setval(k, i, yield_val)
 
             reactions.clear()
+            iso_applied.clear()
 
         return csc_array((vals, (rows, cols)), shape=(n, n))
 
-    def form_matrix(self, rates, fission_yields=None):
+    def form_matrix(self, rates, fission_yields=None, isomeric_branching=None):
         """Form the full transmutation matrix (decay + reactions).
 
         Parameters
@@ -760,6 +906,9 @@ class Chain:
             to be of the form ``{parent : {product : f_yield}}``
             with string nuclide names for ``parent`` and ``product``,
             and ``f_yield`` as the respective fission yield
+        isomeric_branching : dict, optional
+            Isomeric branching ratios to use. Expected to be of the form
+            ``{parent: {reaction: {target: branching_ratio}}}``
 
         Returns
         -------
@@ -771,7 +920,7 @@ class Chain:
         :attr:`decay_matrix`, :meth:`form_rxn_matrix`,
         :meth:`get_default_fission_yields`
         """
-        return self.decay_matrix + self.form_rxn_matrix(rates, fission_yields)
+        return self.decay_matrix + self.form_rxn_matrix(rates, fission_yields, isomeric_branching)
 
     def add_redox_term(self, matrix, buffer, oxidation_states):
         r"""Adds a redox term to the depletion matrix from data contained in
@@ -1201,7 +1350,122 @@ class Chain:
             valid = valid and stat
         return valid
 
-    def reduce(self, initial_isotopes, level=None):
+    def _get_base_name(self, nuclide_name):
+        """Extract base name without isomeric state suffix.
+
+        Parameters
+        ----------
+        nuclide_name : str
+            Full nuclide name
+
+        Returns
+        -------
+        str
+            Base name without '_m1', '_m2', etc.
+
+        Examples
+        --------
+        >>> chain._get_base_name('Ir191')
+        'Ir191'
+        >>> chain._get_base_name('Ir191_m1')
+        'Ir191'
+        """
+        if '_m' in nuclide_name:
+            return nuclide_name.rsplit('_m', 1)[0]
+        return nuclide_name
+
+    def _get_isomeric_siblings(self, nuclide_name):
+        """Get all isomeric siblings (same element-mass, different states).
+
+        Parameters
+        ----------
+        nuclide_name : str
+            Nuclide name (e.g., 'Ir191', 'Ir191_m1')
+
+        Returns
+        -------
+        list of str
+            All siblings including ground and metastable states
+        """
+        if not hasattr(self, '_isomeric_families'):
+            self._build_isomeric_families_cache()
+        return self._isomeric_families.get(nuclide_name, [nuclide_name])
+
+    def _build_isomeric_families_cache(self):
+        """Build cache of isomeric families for fast lookup."""
+        self._isomeric_families = {}
+
+        # Group nuclides by base name
+        families = {}
+        for nuc in self.nuclides:
+            base = self._get_base_name(nuc.name)
+            if base not in families:
+                families[base] = []
+            families[base].append(nuc.name)
+
+        # Map each nuclide to its family
+        for family_list in families.values():
+            for nuc_name in family_list:
+                self._isomeric_families[nuc_name] = family_list
+
+    def _has_pendf_branching(self):
+        """Whether any reaction is a PENDF pathway: a ``pendf_lfs`` or an ``_m<n>`` type."""
+        return any(rx.pendf_lfs is not None or _ISOMER_SUFFIX.search(rx.type)
+                   for nuc in self.nuclides for rx in nuc.reactions)
+
+    def _expand_with_isomeric_siblings(self, isotope_set):
+        """Expand isotope set to include isomeric siblings and branching targets.
+
+        This method adds:
+        1. All isomeric siblings for every nuclide in the set
+        2. If isomeric_branching_targets exists: all branching targets and their siblings
+
+        This ensures that when ``keep_isomeric_siblings=True`` is used during
+        chain reduction, no isomeric branching targets are excluded, which would
+        otherwise cause renormalization warnings.
+
+        Parameters
+        ----------
+        isotope_set : set of str
+            Set of nuclide names to expand (modified in-place).
+
+        Returns
+        -------
+        set of str
+            The expanded isotope set (same object as input, modified in-place).
+        """
+        to_check = list(isotope_set)
+        checked = set()
+
+        while to_check:
+            nuc_name = to_check.pop()
+            if nuc_name in checked:
+                continue
+            checked.add(nuc_name)
+
+            # Add all siblings for this nuclide
+            siblings = self._get_isomeric_siblings(nuc_name)
+            for sibling in siblings:
+                if sibling in self.nuclide_dict and sibling not in isotope_set:
+                    isotope_set.add(sibling)
+                    to_check.append(sibling)
+
+            # If isomeric branching targets exist, also add targets and their siblings
+            if self.isomeric_branching_targets and nuc_name in self.isomeric_branching_targets:
+                for rx_type, targets in self.isomeric_branching_targets[nuc_name].items():
+                    for target in targets:
+                        if target in self.nuclide_dict and target not in isotope_set:
+                            isotope_set.add(target)
+                            to_check.append(target)
+                        # Add siblings for target
+                        for sibling in self._get_isomeric_siblings(target):
+                            if sibling in self.nuclide_dict and sibling not in isotope_set:
+                                isotope_set.add(sibling)
+                                to_check.append(sibling)
+
+        return isotope_set
+
+    def reduce(self, initial_isotopes, level=None, keep_isomeric_siblings=True):
         """Reduce the size of the chain by following transmutation paths
 
         As an example, consider a simple chain with the following
@@ -1227,6 +1491,13 @@ class Chain:
         total destruction rate and decay rate of included isotopes
         will be preserved.
 
+        .. versionadded:: 0.15.3
+            Isomeric branching data is now filtered and preserved in reduced
+            chains. When isomeric targets are partially excluded the surviving
+            targets are retained (and pruned ones recorded); the ratios
+            themselves are renormalized to sum to 1.0 later -- at runtime for
+            flag-only chains and at patch time for embedded ratios -- not here.
+
         Parameters
         ----------
         initial_isotopes : iterable of str
@@ -1238,12 +1509,50 @@ class Chain:
             that all isotopes that appear in the transmutation paths
             of the initial isotopes and their progeny should be
             explored
+        keep_isomeric_siblings : bool, optional
+            Whether to keep all isomeric state siblings together. Only takes
+            effect for chains that carry isomeric-branching data, in the
+            GENDF form (branching targets on the chain) or the PENDF form (a
+            reaction with a ``pendf_lfs`` or an ``_m<n>`` type); for a
+            vanilla/official chain without it this flag is a no-op and
+            ``reduce()`` matches the upstream (sibling-independent) result.
+
+            - True (default): Always keep all isomeric siblings (ground +
+              metastables) when any state is reachable. Required for correct
+              isomeric branching calculations. May increase chain size by
+              10-30%.
+
+            - False: Original behavior. Isomeric states treated independently.
+              May cause isomeric branching failures with partial exclusions.
+              Use this only if you don't need isomeric branching or accept
+              renormalization warnings.
 
         Returns
         -------
         Chain
             Depletion chain containing isotopes that would appear
-            after following up to ``level`` reactions and decay paths
+            after following up to ``level`` reactions and decay paths.
+            If the original chain contains isomeric branching data,
+            the reduced chain will include the filtered isomeric branching
+            (targets/LFS/Q and embedded ratios) for reactions where at least
+            one target is retained.
+
+        Notes
+        -----
+        **Isomeric Branching Handling:**
+
+        Energy-dependent isomeric branching data is filtered based on which
+        isotopes are included in the reduced chain:
+
+        - **All targets retained**: branching data preserved unchanged
+        - **All targets excluded**: isomeric branching entry dropped for that reaction
+        - **Partial exclusion**: surviving targets kept, pruned ones recorded in
+          ``reduce_pruned_targets``; the remaining ratios are renormalized to sum
+          to 1.0 downstream (at runtime for flag-only chains, at patch time for
+          embedded ratios), preserving mass conservation
+
+        This behavior is consistent with fission yield handling, where products
+        are filtered and yields are implicitly renormalized.
 
         """
         check_type("initial_isotopes", initial_isotopes, Iterable, str)
@@ -1253,7 +1562,31 @@ class Chain:
             check_type("level", level, Integral)
             check_greater_than("level", level, 0, equality=True)
 
-        all_isotopes = self._follow(set(initial_isotopes), level)
+        # Validate keep_isomeric_siblings is a bool
+        if not isinstance(keep_isomeric_siblings, bool):
+            raise TypeError(
+                f"keep_isomeric_siblings must be bool, got "
+                f"{type(keep_isomeric_siblings).__name__}"
+            )
+
+        # Sibling expansion only matters for chains that actually carry
+        # isomeric-branching data, in the GENDF or the PENDF form; gating on it
+        # keeps reduce() byte-identical to upstream for vanilla/official chains
+        # (no spurious 10-30% growth).
+        has_iso_metadata = (self.isomeric_branching_targets is not None
+                            or self._has_pendf_branching())
+        expand_siblings = keep_isomeric_siblings and has_iso_metadata
+
+        # First pass: Follow reactions, including isomeric branching targets
+        # when expansion is active
+        all_isotopes = self._follow(set(initial_isotopes), level,
+                                   include_isomeric_targets=expand_siblings)
+
+        # Expand to include isomeric siblings if requested. The families are
+        # built again so that a nuclide added since the last call is seen.
+        if expand_siblings:
+            self._build_isomeric_families_cache()
+            self._expand_with_isomeric_siblings(all_isotopes)
 
         # Avoid re-sorting for fission yields
         name_sort = sorted(all_isotopes)
@@ -1283,9 +1616,12 @@ class Chain:
                         previous.yield_data.restrict_products(name_sort))
                     if new_yields is not None:
                         new_nuclide.add_reaction(*rx)
-                # Maintain total destruction rates but set no target
+                # Maintain total destruction rates but set no target. Keep the
+                # pendf_lfs so the PENDF collapse can still bind this
+                # pathway's MF=10 partial to its (now untracked) row.
                 else:
-                    new_nuclide.add_reaction(rx.type, None, rx.Q, rx.branching_ratio)
+                    new_nuclide.add_reaction(rx.type, None, rx.Q,
+                                             rx.branching_ratio, rx.pendf_lfs)
 
             new_chain.add_nuclide(new_nuclide)
 
@@ -1293,10 +1629,107 @@ class Chain:
         # just the contents
         new_chain.reactions = sorted(new_chain.reactions)
 
+        # Filter isomeric branching targets for reduced chain
+        if self.isomeric_branching_targets:
+            new_targets = {}
+            new_lfs = {}
+            new_q = {}
+            pruned = {}
+            for parent, reactions in self.isomeric_branching_targets.items():
+                if parent not in all_isotopes:
+                    continue
+                new_reactions = {}
+                new_lfs_reactions = {}
+                new_q_reactions = {}
+                pruned_reactions = {}
+                for rx_type, target_list in reactions.items():
+                    retained_indices = [i for i, t in enumerate(target_list)
+                                        if t in all_isotopes]
+                    retained = [target_list[i] for i in retained_indices]
+                    removed = [t for t in target_list if t not in all_isotopes]
+                    if retained:
+                        new_reactions[rx_type] = retained
+                        # Keep LFS in sync
+                        if (self.isomeric_branching_lfs
+                                and parent in self.isomeric_branching_lfs
+                                and rx_type in self.isomeric_branching_lfs[parent]):
+                            lfs_list = self.isomeric_branching_lfs[parent][rx_type]
+                            new_lfs_reactions[rx_type] = [lfs_list[i]
+                                                          for i in retained_indices]
+                        # Keep per-pathway Q in sync (parallel to targets/LFS)
+                        if (self.isomeric_branching_q
+                                and parent in self.isomeric_branching_q
+                                and rx_type in self.isomeric_branching_q[parent]):
+                            q_list = self.isomeric_branching_q[parent][rx_type]
+                            new_q_reactions[rx_type] = [q_list[i]
+                                                        for i in retained_indices]
+                    if removed:
+                        pruned_reactions[rx_type] = removed
+                if new_reactions:
+                    new_targets[parent] = new_reactions
+                if new_lfs_reactions:
+                    new_lfs[parent] = new_lfs_reactions
+                if new_q_reactions:
+                    new_q[parent] = new_q_reactions
+                if pruned_reactions:
+                    pruned[parent] = pruned_reactions
+            new_chain.isomeric_branching_targets = new_targets or None
+            new_chain.isomeric_branching_lfs = new_lfs or None
+            new_chain.isomeric_branching_q = new_q or None
+            new_chain.reduce_pruned_targets = pruned or None
+        else:
+            new_chain.isomeric_branching_targets = None
+            new_chain.isomeric_branching_lfs = None
+            new_chain.isomeric_branching_q = None
+            new_chain.reduce_pruned_targets = None
+
+        # Filter embedded branching ratios for reduced chain
+        if self.isomeric_branching_embedded:
+            new_embedded = {}
+            for (parent, rx_type), data in self.isomeric_branching_embedded.items():
+                if parent not in all_isotopes:
+                    continue
+                retained = [t for t in data['targets'] if t in all_isotopes]
+                if not retained:
+                    continue
+                new_embedded[(parent, rx_type)] = {
+                    'energies': data['energies'],
+                    'targets': retained,
+                    'branching_ratios': {t: data['branching_ratios'][t]
+                                         for t in retained
+                                         if t in data['branching_ratios']}
+                }
+            new_chain.isomeric_branching_embedded = new_embedded or None
+        else:
+            new_chain.isomeric_branching_embedded = None
+
+        # Pre-compute isomeric families cache for the reduced chain
+        new_chain._build_isomeric_families_cache()
+
+        # Carry the root attributes (e.g. the PENDF provenance stamp) through
+        # reduce so a reduced-then-exported chain stays self-identifying.
+        new_chain.root_attrs = dict(getattr(self, 'root_attrs', {}))
+
         return new_chain
 
-    def _follow(self, isotopes, level):
-        """Return all isotopes present up to depth level"""
+    def _follow(self, isotopes, level, include_isomeric_targets=True):
+        """Return all isotopes present up to depth level
+
+        Parameters
+        ----------
+        isotopes : set of str
+            Initial isotopes to follow
+        level : int
+            Maximum depth to follow
+        include_isomeric_targets : bool
+            If True, include all isomeric branching targets.
+            If False, only include the primary reaction target.
+
+        Returns
+        -------
+        set of str
+            All isotopes reachable within the specified level
+        """
         found = isotopes.copy()
         remaining = set(self.nuclide_dict)
         if not found.issubset(remaining):
@@ -1341,6 +1774,23 @@ class Chain:
                               or product in isotopes):
                             continue
                         next_iso.add(product)
+
+                    # Follow isomeric branching targets (co-products at same depth)
+                    if (include_isomeric_targets
+                        and self.isomeric_branching_targets is not None
+                        and iso in self.isomeric_branching_targets
+                        and rxn.type in self.isomeric_branching_targets[iso]):
+
+                        for iso_target in self.isomeric_branching_targets[iso][rxn.type]:
+                            if iso_target not in self:
+                                continue
+                            if iso_target == rxn.target:
+                                continue
+                            if (iso_target in next_iso
+                                or iso_target in found
+                                or iso_target in isotopes):
+                                continue
+                            next_iso.add(iso_target)
 
                 if nuclide.yield_data is not None:
                     for product in nuclide.yield_data.products:
@@ -1423,6 +1873,57 @@ def _get_chain(
     if key not in _CHAIN_CACHE:
         _CHAIN_CACHE[key] = Chain.from_xml(chain_path, fission_q)
     return _CHAIN_CACHE[key]
+
+
+def _check_chain_for_gendf_library(chain):
+    """Stop when a chain in the PENDF form is used with a GENDF library.
+
+    A GENDF library applies isomeric branching to one reaction through the
+    branching targets of the chain. It has no data for the separate ``_m<n>``
+    reactions of a chain in the PENDF form.
+
+    Parameters
+    ----------
+    chain : openmc.deplete.Chain
+        Depletion chain that a GENDF library is used with.
+
+    """
+    for rx in chain.reactions:
+        if _ISOMER_SUFFIX.search(rx):
+            raise ValueError(
+                "Wrong chain/library pair: the depletion chain is in the PENDF "
+                f"form (it has reaction types such as '{rx}'), but a GENDF "
+                "library is in use. Use this chain with a PENDF library, or "
+                "use the GENDF library with a chain in the GENDF form "
+                "(tools/add_gendf_isomeric_branching_to_chain.py).")
+
+
+def _check_chain_for_pendf_library(chain):
+    """Stop when a chain in the GENDF form is used with a PENDF library.
+
+    A PENDF library gives one cross section for each ``_m<n>`` reaction of the
+    chain. The branching targets of a chain in the GENDF form are applied only
+    with a GENDF library, so the isomeric branching would be lost.
+
+    Parameters
+    ----------
+    chain : openmc.deplete.Chain
+        Depletion chain that a PENDF library is used with.
+
+    """
+    targets = chain.isomeric_branching_targets
+    if targets:
+        nuc, reactions = next(iter(targets.items()))
+        rx = next(iter(reactions))
+        raise ValueError(
+            "Wrong chain/library pair: the depletion chain is in the GENDF "
+            f"form (isomeric branching targets on {len(targets)} nuclide(s), "
+            f"e.g. {nuc} {rx} -> {' '.join(reactions[rx])}, read from "
+            "<isomeric_branching> elements without a pendf_lfs list or from "
+            "<isomeric_yields>), but a PENDF library is in use. Use this "
+            "chain with a GENDF library, or use the PENDF library with a "
+            "chain in the PENDF form "
+            "(tools/add_pendf_isomeric_branching_to_chain.py).")
 
 
 def _invalidate_chain_cache(chain):
