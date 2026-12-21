@@ -21,6 +21,7 @@ from openmc.exceptions import DataError
 import openmc.lib
 from openmc.mpi import comm
 from .abc import OperatorResult
+from .nuclide import _ISOMER_SUFFIX
 from .openmc_operator import OpenMCOperator
 from .pool import _distribute
 from .results import Results
@@ -28,6 +29,8 @@ from .helpers import (
     DirectReactionRateHelper, ChainFissionHelper, ConstantFissionYieldHelper,
     FissionYieldCutoffHelper, AveragedFissionYieldHelper, EnergyScoreHelper,
     SourceRateHelper, FluxCollapseHelper)
+from .pendf.helpers import PendfFluxCollapseHelper
+from .pendf.operators import _resolve_pendf_flux_options
 
 
 __all__ = ["CoupledOperator", "Operator", "OperatorResult"]
@@ -81,6 +84,33 @@ def _get_nuclides_with_data(cross_sections):
                 nuclides.add(name)
 
     return nuclides
+
+
+def _check_chain_not_isomeric(chain):
+    """Reject a product-qualified isomeric depletion chain.
+
+    A folded PENDF chain unfolds into reaction types such as ``(n,gamma)_m1``
+    that continuous-energy tallies cannot resolve into isomer partials. Such a
+    chain is accepted only by the "pendf-flux" reaction rate mode, which
+    collapses the rates from a PENDF library; every other mode raises a
+    :class:`ValueError` naming an offending type and pointing at that mode and
+    at the transport-independent (MicroXS + IndependentOperator) workflow.
+
+    Parameters
+    ----------
+    chain : openmc.deplete.Chain
+        Depletion chain whose aggregated reaction types are inspected.
+
+    """
+    for rx in chain.reactions:
+        if _ISOMER_SUFFIX.search(rx):
+            raise ValueError(
+                f"The depletion chain carries product-qualified isomeric "
+                f"reaction types (e.g. '{rx}'); continuous-energy reaction rate "
+                f"tallies cannot resolve isomer partials. Use "
+                f"reaction_rate_mode='pendf-flux' with a pendf_library, the "
+                f"transport-independent workflow (MicroXS + IndependentOperator), "
+                f"or a chain without <isomeric_branching> decoration.")
 
 
 class CoupledOperator(OpenMCOperator):
@@ -138,20 +168,35 @@ class CoupledOperator(OpenMCOperator):
         ``fission_yield_mode``. Will be passed directly on to the
         helper. Passing a value of None will use the defaults for
         the associated helper.
-    reaction_rate_mode : {"direct", "flux"}, optional
+    reaction_rate_mode : {"direct", "flux", "pendf-flux"}, optional
         Indicate how one-group reaction rates should be calculated. The "direct"
         method tallies transmutation reaction rates directly. The "flux" method
         tallies a multigroup flux spectrum and then collapses one-group reaction
         rates after a transport solve (with an option to tally some reaction
-        rates directly).
+        rates directly). The "pendf-flux" method tallies a multigroup flux
+        spectrum in the group structure of a PENDF library and collapses it
+        with the library's pointwise or grouped cross sections after each
+        transport solve, fission included. Every reaction in the depletion
+        chain gets a rate this way, including the isomer-resolved reactions
+        (for example ``(n,gamma)_m1``) of a folded PENDF chain that
+        continuous-energy tallies cannot resolve. Selected reactions can still
+        be tallied directly. Requires the ``pendf_library`` argument.
 
         .. versionadded:: 0.12.1
+
+        .. versionchanged:: 0.15.4
+            Added the "pendf-flux" mode.
     reaction_rate_opts : dict, optional
         Keyword arguments that are passed to the reaction rate helper class.
         When ``reaction_rate_mode`` is set to "flux", energy group boundaries
         can be set using the "energies" key. See the
         :class:`~openmc.deplete.helpers.FluxCollapseHelper` class for all
-        options.
+        options. When it is set to "pendf-flux", the accepted keys are
+        "energies" (required for a pointwise library, given as a group
+        structure name or an array of edges in eV; a grouped library uses its
+        own edges and rejects a different structure), "reactions" and
+        "nuclides" (the direct-tally override pair) and "partial_binding". See
+        :class:`~openmc.deplete.pendf.helpers.PendfFluxCollapseHelper`.
 
         .. versionadded:: 0.12.1
     reduce_chain_level : int, optional
@@ -166,6 +211,13 @@ class CoupledOperator(OpenMCOperator):
         material to volume of the cell they fill.
 
         .. versionadded:: 0.14.0
+    pendf_library : openmc.data.PendfLibrary or openmc.data.GroupedPendfLibrary or PathLike, optional
+        PENDF library whose cross sections are collapsed against the tallied
+        flux in "pendf-flux" mode. A path is opened with
+        :func:`openmc.data.open_pendf_library` and kept open for the life of
+        the operator. Only valid with ``reaction_rate_mode="pendf-flux"``.
+
+        .. versionadded:: 0.15.4
 
     Attributes
     ----------
@@ -180,6 +232,9 @@ class CoupledOperator(OpenMCOperator):
         Total number of atoms in simulation.
     nuclides_with_data : set of str
         A set listing all unique nuclides available from cross_sections.xml.
+        This is the transport data set; in "pendf-flux" mode a chain
+        nuclide the PENDF library carries can still receive a reaction rate
+        without being in it.
     chain : openmc.deplete.Chain
         The depletion chain information necessary to form matrices and tallies.
     reaction_rates : openmc.deplete.ReactionRates
@@ -208,7 +263,7 @@ class CoupledOperator(OpenMCOperator):
                  normalization_mode="fission-q", fission_q=None,
                  fission_yield_mode="constant", fission_yield_opts=None,
                  reaction_rate_mode="direct", reaction_rate_opts=None,
-                 reduce_chain_level=None):
+                 reduce_chain_level=None, pendf_library=None):
 
         # check for old call to constructor
         if isinstance(model, openmc.Geometry):
@@ -244,6 +299,16 @@ class CoupledOperator(OpenMCOperator):
             reaction_rate_opts = {}
         if fission_yield_opts is None:
             fission_yield_opts = {}
+
+        # Cross-checks the mode against the library, opens a library given as a
+        # path and settles the group structure. Everything is None unless the
+        # mode is 'pendf-flux'. Done before super().__init__ because that call
+        # builds the reaction rate helper.
+        self._pendf_library, self._pendf_energies, self._pendf_helper_opts = \
+            _resolve_pendf_flux_options(
+                pendf_library, reaction_rate_mode, reaction_rate_opts)
+        self._reaction_rate_mode = reaction_rate_mode
+
         helper_kwargs = {
             'reaction_rate_mode': reaction_rate_mode,
             'normalization_mode': normalization_mode,
@@ -265,6 +330,13 @@ class CoupledOperator(OpenMCOperator):
             fission_q=fission_q,
             helper_kwargs=helper_kwargs,
             reduce_chain_level=reduce_chain_level)
+
+        if reaction_rate_mode == "pendf-flux":
+            # Lazy import: chain_check reaches microxs, which imports this module
+            from .pendf.chain_check import _verify_pendf_chain_stamp
+            _verify_pendf_chain_stamp(self.chain, self._pendf_library)
+        else:
+            _check_chain_not_isomeric(self.chain)
 
     def _differentiate_burnable_mats(self):
         """Assign distribmats for each burnable material"""
@@ -305,6 +377,26 @@ class CoupledOperator(OpenMCOperator):
         """
         return _get_nuclides_with_data(cross_sections)
 
+    def _get_rate_nuclides_with_data(self):
+        """Nuclides that can receive a reaction rate
+
+        In "pendf-flux" mode the rates come from the PENDF library rather than
+        from the continuous-energy data, so a chain nuclide the library carries
+        gets a rate row and a collapsed rate even with no entry in
+        ``cross_sections.xml``. It stays out of the transport model all the
+        same: no materials.xml entry, no ``openmc.lib`` density, no tally.
+
+        Returns
+        -------
+        set of str
+            Nuclides that can receive a reaction rate; the transport data set
+            widened by the PENDF library in "pendf-flux" mode.
+
+        """
+        if self._reaction_rate_mode == "pendf-flux":
+            return self.nuclides_with_data | set(self._pendf_library.nuclides)
+        return super()._get_rate_nuclides_with_data()
+
     def _get_helper_classes(self, helper_kwargs):
         """Create the ``_rate_helper``, ``_normalization_helper``, and
         ``_yield_helper`` objects.
@@ -338,6 +430,12 @@ class CoupledOperator(OpenMCOperator):
                 self.reaction_rates.n_react,
                 **reaction_rate_opts
             )
+        elif reaction_rate_mode == "pendf-flux":
+            self._rate_helper = PendfFluxCollapseHelper(
+                self.reaction_rates.n_nuc, self.reaction_rates.n_react,
+                self._pendf_library, self.chain, self._pendf_energies,
+                ce_nuclides=self.nuclides_with_data,
+                **self._pendf_helper_opts)
         else:
             raise ValueError("Invalid reaction rate mode.")
 
@@ -397,7 +495,13 @@ class CoupledOperator(OpenMCOperator):
         for mat in self.materials:
             mat._nuclides.sort(key=lambda x: nuclides.index(x[0]))
 
-        self.materials.export_to_xml(nuclides_to_ignore=self._decay_nucs)
+        # Everything the transport model cannot represent stays out of the XML.
+        # Outside "pendf-flux" this is exactly ``self._decay_nucs``; in that
+        # mode a nuclide with a PENDF rate but no continuous-energy data is
+        # burnable yet still has no place in the transport model.
+        self.materials.export_to_xml(nuclides_to_ignore=[
+            nuc for nuc in self.chain.nuclide_dict
+            if nuc not in self.nuclides_with_data])
 
     def __call__(self, vec, source_rate) -> OperatorResult:
         """Runs a simulation.

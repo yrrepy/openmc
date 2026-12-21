@@ -31,6 +31,7 @@ import openmc.data
 ReactionInfo = namedtuple('ReactionInfo', ('mts', 'secondaries'))
 
 REACTIONS = {
+    "(n,n')": ReactionInfo({4}, ()),
     '(n,2nd)': ReactionInfo({11}, ('H2',)),
     '(n,2n)': ReactionInfo(set(chain([16], range(875, 892))), ()),
     '(n,3n)': ReactionInfo({17}, ()),
@@ -118,6 +119,21 @@ REACTIONS = {
 }
 
 __all__ = ["Chain", "REACTIONS"]
+
+# Matches a trailing metastable state qualifier, e.g. the '_m1' in the
+# nuclide name 'Am242_m1' or in the product-qualified reaction type
+# '(n,gamma)_m1'. Used by :func:`_strip_metastable_suffix`.
+_METASTABLE_SUFFIX = re.compile(r'_m\d+$')
+
+
+def _strip_metastable_suffix(name):
+    """Strip a trailing metastable ``_m<digits>`` qualifier from a string.
+
+    Serves both nuclide names (e.g. ``'Am242_m1'`` -> ``'Am242'``) and
+    product-qualified reaction-type strings (e.g. ``'(n,gamma)_m1'`` ->
+    ``'(n,gamma)'``). Strings without such a suffix are returned unchanged.
+    """
+    return _METASTABLE_SUFFIX.sub('', name)
 
 
 def replace_missing(product, decay_data):
@@ -270,6 +286,11 @@ class Chain:
         self.nuclide_dict = {}
         self._fission_yields = None
         self._decay_matrix = None
+        # Unknown attributes on the <depletion_chain> root element, preserved
+        # verbatim across from_xml -> export_to_xml (e.g. the PENDF provenance
+        # stamp the chain patcher writes). Empty for a vanilla chain, so nothing
+        # extra is emitted and the output stays byte-identical.
+        self.root_attrs: dict = {}
 
     def __contains__(self, nuclide):
         return nuclide in self.nuclide_dict
@@ -557,6 +578,10 @@ class Chain:
         # Load XML tree
         root = ET.parse(str(filename))
 
+        # Preserve any attributes on the <depletion_chain> root element (e.g.
+        # the PENDF provenance stamp) so export_to_xml can re-emit them.
+        chain.root_attrs = dict(root.getroot().attrib)
+
         for i, nuclide_elem in enumerate(root.findall('nuclide')):
             this_q = fission_q.get(get_text(nuclide_elem, "name"))
 
@@ -579,6 +604,10 @@ class Chain:
         """
 
         root_elem = ET.Element('depletion_chain')
+        # Re-emit any preserved root attributes (e.g. the PENDF provenance
+        # stamp). A vanilla chain carries none, so nothing is emitted here.
+        for key, value in getattr(self, 'root_attrs', {}).items():
+            root_elem.set(key, str(value))
         for nuclide in self.nuclides:
             root_elem.append(nuclide.to_xml_element())
 
@@ -714,7 +743,10 @@ class Chain:
             nuc_ind = index_nuc[nuc.name]
             nuc_rates = rates[nuc_ind, :]
 
-            for r_type, target, _, br in nuc.reactions:
+            for rx in nuc.reactions:
+                r_type = rx.type
+                target = rx.target
+                br = rx.branching_ratio
                 r_id = index_rx[r_type]
                 path_rate = nuc_rates[r_id]
 
@@ -732,9 +764,11 @@ class Chain:
                         setval(k, i, path_rate * br)
 
                     # Determine light nuclide production, e.g., (n,d) should
-                    # produce H2
+                    # produce H2. Product-qualified types ((n,gamma)_m1)
+                    # share their base type's secondaries.
                     if path_rate != 0.0:
-                        light_nucs = REACTIONS[r_type].secondaries
+                        base_type = _strip_metastable_suffix(r_type)
+                        light_nucs = REACTIONS[base_type].secondaries
                         for light_nuc in light_nucs:
                             k = self.nuclide_dict.get(light_nuc)
                             if k is not None:
@@ -1204,7 +1238,7 @@ class Chain:
             valid = valid and stat
         return valid
 
-    def reduce(self, initial_isotopes, level=None):
+    def reduce(self, initial_isotopes, level=None, keep_isomeric_siblings=True):
         """Reduce the size of the chain by following transmutation paths
 
         As an example, consider a simple chain with the following
@@ -1230,6 +1264,12 @@ class Chain:
         total destruction rate and decay rate of included isotopes
         will be preserved.
 
+        .. versionchanged:: 0.15.4
+            Added the ``keep_isomeric_siblings`` parameter. When enabled
+            (the default), whenever any state of a nuclide is reached, all
+            of its isomeric siblings present in the original chain (ground
+            plus metastable) are kept together in the reduced chain.
+
         Parameters
         ----------
         initial_isotopes : iterable of str
@@ -1241,6 +1281,12 @@ class Chain:
             that all isotopes that appear in the transmutation paths
             of the initial isotopes and their progeny should be
             explored
+        keep_isomeric_siblings : bool, optional
+            Whether to keep all isomeric siblings (ground plus metastable
+            states of the same nuclide) together whenever any one of them is
+            reachable. Defaults to True, which keeps isomeric pathways intact
+            for activation. If False, isomeric states are treated
+            independently, reproducing the pre-0.15.4 behavior.
 
         Returns
         -------
@@ -1250,6 +1296,10 @@ class Chain:
 
         """
         check_type("initial_isotopes", initial_isotopes, Iterable, str)
+        if not isinstance(keep_isomeric_siblings, bool):
+            raise TypeError(
+                "keep_isomeric_siblings must be bool, got "
+                f"{type(keep_isomeric_siblings).__name__}")
         if level is None:
             level = math.inf
         else:
@@ -1257,6 +1307,11 @@ class Chain:
             check_greater_than("level", level, 0, equality=True)
 
         all_isotopes = self._follow(set(initial_isotopes), level)
+
+        # Expand to include isomeric siblings so ground and metastable states
+        # of the same nuclide are kept together
+        if keep_isomeric_siblings:
+            self._expand_with_isomeric_siblings(all_isotopes)
 
         # Avoid re-sorting for fission yields
         name_sort = sorted(all_isotopes)
@@ -1286,9 +1341,12 @@ class Chain:
                         previous.yield_data.restrict_products(name_sort))
                     if new_yields is not None:
                         new_nuclide.add_reaction(*rx)
-                # Maintain total destruction rates but set no target
+                # Maintain total destruction rates but set no target. Keep the
+                # pendf_lfs so the PENDF collapse can still bind this
+                # pathway's MF=10 partial to its (now untracked) row.
                 else:
-                    new_nuclide.add_reaction(rx.type, None, rx.Q, rx.branching_ratio)
+                    new_nuclide.add_reaction(rx.type, None, rx.Q,
+                                             rx.branching_ratio, rx.pendf_lfs)
 
             new_chain.add_nuclide(new_nuclide)
 
@@ -1296,7 +1354,68 @@ class Chain:
         # just the contents
         new_chain.reactions = sorted(new_chain.reactions)
 
+        # Carry the root attributes (e.g. the PENDF provenance stamp) through
+        # reduce so a reduced-then-exported chain stays self-identifying.
+        new_chain.root_attrs = dict(getattr(self, 'root_attrs', {}))
+
         return new_chain
+
+    @staticmethod
+    def _get_base_name(nuclide_name):
+        """Return the nuclide name without its isomeric state suffix.
+
+        Examples
+        --------
+        >>> Chain._get_base_name('Ir191')
+        'Ir191'
+        >>> Chain._get_base_name('Ir191_m1')
+        'Ir191'
+        """
+        return _strip_metastable_suffix(nuclide_name)
+
+    def _build_isomeric_families(self):
+        """Map each nuclide name to its isomeric family (ground + metastables).
+
+        Built fresh on each call rather than cached on the chain: the mapping
+        is only needed for the duration of a single :meth:`reduce`, and caching
+        it on ``self`` would go stale if nuclides were added between reductions.
+        """
+        families = defaultdict(list)
+        for nuc in self.nuclides:
+            families[self._get_base_name(nuc.name)].append(nuc.name)
+
+        isomeric_families = {}
+        for family in families.values():
+            for name in family:
+                isomeric_families[name] = family
+        return isomeric_families
+
+    def _expand_with_isomeric_siblings(self, isotope_set):
+        """Expand an isotope set in place to include all isomeric siblings.
+
+        For every nuclide in ``isotope_set``, add any ground or metastable
+        sibling that is present in the chain. This keeps isomeric pathways
+        intact when the chain is reduced.
+
+        Parameters
+        ----------
+        isotope_set : set of str
+            Set of nuclide names to expand (modified in place).
+
+        Returns
+        -------
+        set of str
+            The expanded set (same object as the input).
+        """
+        families = self._build_isomeric_families()
+        to_check = list(isotope_set)
+        while to_check:
+            name = to_check.pop()
+            for sibling in families.get(name, [name]):
+                if sibling in self.nuclide_dict and sibling not in isotope_set:
+                    isotope_set.add(sibling)
+                    to_check.append(sibling)
+        return isotope_set
 
     def _follow(self, isotopes, level):
         """Return all isotopes present up to depth level"""

@@ -18,7 +18,9 @@ from openmc.mpi import comm
 from .abc import ReactionRateHelper, OperatorResult
 from .openmc_operator import OpenMCOperator
 from .pool import _distribute
-from .microxs import MicroXS
+from .microxs import MicroXS, read_local_microxs_hdf5
+from .pendf.chain_check import _check_pathway_consistency
+from .nuclide import _ISOMER_SUFFIX
 from .results import Results
 from .helpers import ChainFissionHelper, ConstantFissionYieldHelper, SourceRateHelper
 
@@ -116,17 +118,19 @@ class IndependentOperator(OpenMCOperator):
                  fission_q=None,
                  prev_results=None,
                  reduce_chain_level=None,
-                 fission_yield_opts=None):
+                 fission_yield_opts=None,
+                 _prefiltered=False):
         # Validate micro-xs parameters
         check_type('materials', materials, Iterable, openmc.Material)
         check_type('micros', micros, Iterable, MicroXS)
         materials = openmc.Materials(materials)
 
-        if not (len(fluxes) == len(micros) == len(materials)):
-            msg = (f'The length of fluxes ({len(fluxes)}) should be equal to '
-                   f'the length of micros ({len(micros)}) and the length of '
-                   f'materials ({len(materials)}).')
-            raise ValueError(msg)
+        if not _prefiltered:
+            if not (len(fluxes) == len(micros) == len(materials)):
+                msg = (f'The length of fluxes ({len(fluxes)}) should be equal '
+                       f'to the length of micros ({len(micros)}) and the '
+                       f'length of materials ({len(materials)}).')
+                raise ValueError(msg)
 
         if keff is not None:
             check_type('keff', keff, tuple, float)
@@ -139,10 +143,11 @@ class IndependentOperator(OpenMCOperator):
         helper_kwargs = {'normalization_mode': normalization_mode,
                          'fission_yield_opts': fission_yield_opts}
 
-        # Sort fluxes and micros in same order that materials get sorted
-        index_sort = np.argsort([mat.id for mat in materials])
-        fluxes = [fluxes[i] for i in index_sort]
-        micros = [micros[i] for i in index_sort]
+        if not _prefiltered:
+            # Sort fluxes and micros in same order that materials get sorted
+            index_sort = np.argsort([mat.id for mat in materials])
+            fluxes = [fluxes[i] for i in index_sort]
+            micros = [micros[i] for i in index_sort]
 
         self.fluxes = fluxes
         super().__init__(
@@ -153,6 +158,46 @@ class IndependentOperator(OpenMCOperator):
             fission_q=fission_q,
             helper_kwargs=helper_kwargs,
             reduce_chain_level=reduce_chain_level)
+
+        # Isomeric pathway reactions are matched to the chain by reaction type,
+        # so a product-qualified pathway present on only one side would be
+        # silently dropped or zeroed; fail loudly instead (chain is the reduced
+        # one built above). Ordinary non-isomeric usage is untouched.
+        for micro in self.cross_sections:
+            _check_pathway_consistency(self.chain, micro)
+
+        # Announce PENDF isomeric branching once at setup, mirroring the GENDF
+        # operator's banner idiom (plain rank-0 print; see openmc/deplete/abc.py).
+        # Two-sided guard: the reduced chain must carry a pendf_lfs-qualified
+        # '_m'-suffixed reaction AND the MicroXS must actually resolve at least
+        # one product-qualified ('_m'-suffixed) reaction. A stock chain or an
+        # all-fallback MicroXS with zero qualified rows stays silent.
+        chain_has_isomeric = any(
+            rx.pendf_lfs is not None and _ISOMER_SUFFIX.search(rx.type)
+            for nuc in self.chain.nuclides
+            for rx in nuc.reactions)
+        micro_has_isomeric = any(
+            _ISOMER_SUFFIX.search(rx)
+            for micro in self.cross_sections
+            for rx in micro.reactions)
+        if comm.rank == 0 and chain_has_isomeric and micro_has_isomeric:
+            print("[openmc.deplete] Depletion is using PENDF Isomeric Branching")
+
+        # Filter to local materials only (MPI distribution)
+        if comm.size > 1:
+            if not _prefiltered:
+                local_indices = [self._mat_index_map[m]
+                                 for m in self.local_mats]
+                self.fluxes = [self.fluxes[i] for i in local_indices]
+                self.cross_sections = [self.cross_sections[i]
+                                       for i in local_indices]
+
+            # Remap to 0-based local indices; drop non-local materials
+            self._mat_index_map = {
+                lm: i for i, lm in enumerate(self.local_mats)}
+            local_set = set(self.local_mats)
+            self.materials = openmc.Materials(
+                [m for m in self.materials if str(m.id) in local_set])
 
     @classmethod
     def from_nuclides(cls, volume, nuclides,
@@ -224,6 +269,100 @@ class IndependentOperator(OpenMCOperator):
                    reduce_chain_level=reduce_chain_level,
                    fission_yield_opts=fission_yield_opts)
 
+    @classmethod
+    def from_microxs_file(
+        cls,
+        materials,
+        microxs_file,
+        chain_file=None,
+        keff=None,
+        normalization_mode='fission-q',
+        fission_q=None,
+        prev_results=None,
+        reduce_chain_level=None,
+        fission_yield_opts=None,
+    ):
+        """Construct operator from a pre-written MicroXS HDF5 file.
+
+        Each MPI rank reads only its local material slices from the file,
+        eliminating the memory peak from loading all cross sections at once.
+
+        .. versionadded:: 0.15.4
+
+        Parameters
+        ----------
+        materials : iterable of openmc.Material
+            All materials in the model (not just local). Must include all
+            depletable materials whose IDs appear in the HDF5 file.
+        microxs_file : path-like
+            Path to HDF5 file written by
+            :func:`~openmc.deplete.write_global_microxs_hdf5`.
+        chain_file : PathLike or Chain, optional
+            Path to the depletion chain XML file or instance of
+            openmc.deplete.Chain. Defaults to ``openmc.config['chain_file']``.
+        keff : 2-tuple of float, optional
+            keff eigenvalue and uncertainty from transport calculation.
+        normalization_mode : {"fission-q", "source-rate"}
+            How reaction rates should be calculated.
+        fission_q : dict, optional
+            Dictionary of nuclides and their fission Q values [eV].
+        prev_results : Results, optional
+            Results from a previous depletion calculation.
+        reduce_chain_level : int, optional
+            Depth of the search when reducing the depletion chain.
+        fission_yield_opts : dict, optional
+            Arguments for the FissionYieldHelper.
+
+        Returns
+        -------
+        IndependentOperator
+
+        See Also
+        --------
+        write_global_microxs_hdf5 : Write the HDF5 file consumed here.
+        read_local_microxs_hdf5 : Low-level reader used internally.
+
+        """
+        check_type('materials', materials, Iterable, openmc.Material)
+        materials_obj = openmc.Materials(materials)
+
+        # Determine burnable materials in sorted order (same logic as
+        # OpenMCOperator._get_burnable_mats)
+        burnable_mats = sorted(
+            [str(mat.id) for mat in materials_obj if mat.depletable], key=int)
+        local_mats = _distribute(burnable_mats)
+
+        local_micros, local_flux_with_energy = read_local_microxs_hdf5(
+            microxs_file, local_mats)
+
+        # Build fluxes list from HDF5 data or default to unit flux
+        if local_flux_with_energy is not None:
+            local_fluxes = [item[0] for item in local_flux_with_energy]
+        else:
+            n_groups = local_micros[0].data.shape[2] if local_micros else 1
+            local_fluxes = [np.ones(n_groups) for _ in local_mats]
+
+        op = cls(
+            materials_obj,
+            local_fluxes,
+            local_micros,
+            chain_file=chain_file,
+            keff=keff,
+            normalization_mode=normalization_mode,
+            fission_q=fission_q,
+            prev_results=prev_results,
+            reduce_chain_level=reduce_chain_level,
+            fission_yield_opts=fission_yield_opts,
+            _prefiltered=True,
+        )
+
+        # Verify _distribute agreement between from_microxs_file and __init__
+        assert list(op.local_mats) == list(local_mats), (
+            f"_distribute mismatch: from_microxs_file got {local_mats}, "
+            f"but __init__ computed {op.local_mats}")
+
+        return op
+
     @staticmethod
     def _consolidate_nuclides_to_material(nuclides, nuc_units, volume):
         """Puts nuclide list into an openmc.Materials object.
@@ -276,6 +415,8 @@ class IndependentOperator(OpenMCOperator):
             Set of nuclide names that have cross section data
 
         """
+        if not cross_sections:
+            return set()
         return set(cross_sections[0].nuclides)
 
     class _IndependentRateHelper(ReactionRateHelper):
@@ -420,36 +561,14 @@ class IndependentOperator(OpenMCOperator):
         return copy.deepcopy(op_result)
 
     def _update_materials(self):
-        """Updates material compositions in OpenMC on all processes."""
-
-        for rank in range(comm.size):
-            number_i = comm.bcast(self.number, root=rank)
-
-            for mat in number_i.materials:
-                nuclides = []
-                densities = []
-                for nuc in number_i.nuclides:
-                    if nuc in self.nuclides_with_data:
-                        val = 1.0e-24 * number_i.get_atom_density(mat, nuc)
-
-                        # If nuclide is zero, do not add to the problem.
-                        if val > 0.0:
-                            if self.round_number:
-                                val_magnitude = np.floor(np.log10(val))
-                                val_scaled = val / 10**val_magnitude
-                                val_round = round(val_scaled, 8)
-
-                                val = val_round * 10**val_magnitude
-
-                            nuclides.append(nuc)
-                            densities.append(val)
-                        else:
-                            # Only output warnings if values are significantly
-                            # negative. CRAM does not guarantee positive
-                            # values.
-                            if val < -1.0e-21:
-                                print(f'WARNING: nuclide {nuc} in material'
-                                      f'{mat} is negative (density = {val}'
-
-                                      ' atom/b-cm)')
-                            number_i[mat, nuc] = 0.0
+        """Zero out negative nuclide densities on local materials."""
+        for mat in self.number.materials:
+            for nuc in self.number.nuclides:
+                if nuc in self.nuclides_with_data:
+                    val = 1.0e-24 * self.number.get_atom_density(mat, nuc)
+                    if val < 0.0:
+                        if val < -1.0e-21:
+                            print(f'WARNING: nuclide {nuc} in material '
+                                  f'{mat} is negative (density = {val}'
+                                  ' atom/b-cm)')
+                        self.number[mat, nuc] = 0.0
