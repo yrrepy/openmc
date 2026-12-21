@@ -124,6 +124,25 @@ def test_from_microxs_file_with_flux(tmp_path):
         np.testing.assert_array_equal(f, flux)
 
 
+def test_from_microxs_file_reduce_chain(tmp_path):
+    """from_microxs_file reduces the chain over all materials."""
+    micro_xs = MicroXS.from_csv(ONE_GROUP_XS)
+    materials = [_make_material(1), _make_material(2)]
+    materials[1].add_nuclide('Xe135', 1e-6)
+    mat_ids = sorted([str(m.id) for m in materials], key=int)
+
+    fname = tmp_path / 'microxs.h5'
+    write_global_microxs_hdf5([micro_xs] * 2, fname, mat_ids)
+
+    op = IndependentOperator.from_microxs_file(
+        materials, fname, chain_file=CHAIN_PATH, reduce_chain_level=1)
+
+    expected = Chain.from_xml(CHAIN_PATH).reduce(['U235', 'U238', 'Xe135'], 1)
+    assert [nuc.name for nuc in op.chain.nuclides] == \
+        [nuc.name for nuc in expected.nuclides]
+    assert len(op.chain) < len(Chain.from_xml(CHAIN_PATH))
+
+
 def test_prefiltered_skips_validation(tmp_path):
     """_prefiltered=True allows len(micros) < len(materials)."""
     micro_xs = MicroXS.from_csv(ONE_GROUP_XS)

@@ -16,6 +16,7 @@ import openmc
 from openmc.checkvalue import check_type
 from openmc.mpi import comm
 from .abc import ReactionRateHelper, OperatorResult
+from .chain import _get_chain
 from .openmc_operator import OpenMCOperator
 from .pool import _distribute
 from .microxs import MicroXS
@@ -429,6 +430,16 @@ class IndependentOperator(OpenMCOperator):
                 f"MPI over-decomposition: {comm.size} ranks for {n_materials} "
                 f"materials in {microxs_file}. Use at most {n_materials} ranks "
                 f"for this file.")
+
+        # Reduce the chain over all materials, before they are filtered down
+        # to this rank's materials, so that every rank gets the same chain
+        if reduce_chain_level is not None:
+            init_nuclides = {name for mat in materials if mat.depletable
+                             for name, *_ in mat.nuclides}
+            chain_file = _get_chain(chain_file, fission_q).reduce(
+                init_nuclides, reduce_chain_level,
+                keep_isomeric_siblings=keep_isomeric_siblings)
+            reduce_chain_level = None
 
         local_materials, local_fluxes, local_micros, metadata, mmap_ref = \
             _load_local_microxs(materials, microxs_file, mmap=mmap)
