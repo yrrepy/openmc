@@ -24,10 +24,14 @@ from .abc import OperatorResult
 from .openmc_operator import OpenMCOperator
 from .pool import _distribute
 from .results import Results
+from openmc.mgxs import GROUP_STRUCTURES
 from .helpers import (
     DirectReactionRateHelper, ChainFissionHelper, ConstantFissionYieldHelper,
     FissionYieldCutoffHelper, AveragedFissionYieldHelper, EnergyScoreHelper,
     SourceRateHelper, FluxCollapseHelper)
+from .gendf.helpers import DirectWithFluxHelper, GENDFFluxCollapseHelper
+from .gendf.operators import (
+    _setup_coupled_isomeric_branching, _validate_mt4_fallback)
 
 
 __all__ = ["CoupledOperator", "Operator", "OperatorResult"]
@@ -138,20 +142,36 @@ class CoupledOperator(OpenMCOperator):
         ``fission_yield_mode``. Will be passed directly on to the
         helper. Passing a value of None will use the defaults for
         the associated helper.
-    reaction_rate_mode : {"direct", "flux"}, optional
+    reaction_rate_mode : {"direct", "direct_with_flux", "flux", "gendf-flux"}, optional
         Indicate how one-group reaction rates should be calculated. The "direct"
         method tallies transmutation reaction rates directly. The "flux" method
         tallies a multigroup flux spectrum and then collapses one-group reaction
         rates after a transport solve (with an option to tally some reaction
-        rates directly).
+        rates directly). The "direct_with_flux" method combines direct reaction
+        rate tallies with a flux spectrum tally for automatic isomeric branching
+        support; the energy structure is auto-detected from chain isomeric
+        branching data (CCFE-709 or UKAEA-1102). The "gendf-flux" method
+        tallies a multigroup flux spectrum in the GENDF library's group
+        structure and collapses it with GENDF group-wise cross sections
+        (fission is direct-tallied by default); this provides reaction rates
+        for lumped reactions such as (n,n') that are absent from most
+        continuous-energy HDF5 libraries, and supports isomeric branching.
+        Requires the ``gendf_library`` argument.
 
         .. versionadded:: 0.12.1
+
+        .. versionchanged:: 0.15.4
+            Added "direct_with_flux" mode for isomeric branching support and
+            "gendf-flux" mode for GENDF-based reaction rates.
     reaction_rate_opts : dict, optional
         Keyword arguments that are passed to the reaction rate helper class.
         When ``reaction_rate_mode`` is set to "flux", energy group boundaries
-        can be set using the "energies" key. See the
-        :class:`~openmc.deplete.helpers.FluxCollapseHelper` class for all
-        options.
+        can be set using the "energies" key (when omitted and a
+        ``gendf_library`` is given, the GENDF group structure is used, which
+        is required for isomeric branching). See the
+        :class:`~openmc.deplete.helpers.FluxCollapseHelper` and
+        :class:`~openmc.deplete.helpers.GENDFFluxCollapseHelper` classes for
+        all options.
 
         .. versionadded:: 0.12.1
     reduce_chain_level : int, optional
@@ -159,6 +179,20 @@ class CoupledOperator(OpenMCOperator):
         value of ``None`` implies no limit on the depth.
 
         .. versionadded:: 0.12
+    keep_isomeric_siblings : bool, optional
+        Whether to keep all isomeric state siblings together during chain
+        reduction. Only takes effect when the chain carries isomeric-branching
+        metadata; with an official chain that has none, this flag is a no-op and
+        reduction matches upstream.
+
+        - True (default): Always keep all isomeric siblings (ground +
+          metastables) when any state is reachable. Required for correct
+          isomeric branching calculations. May increase chain size by 10-30%.
+        - False: Original behavior. Isomeric states treated independently.
+          May cause isomeric branching failures with partial exclusions.
+
+        .. versionadded:: 0.15.4
+
     diff_volume_method : str
         Specifies how the volumes of the new materials should be found. Default
         is to 'divide equally' which divides the original material volume
@@ -166,6 +200,25 @@ class CoupledOperator(OpenMCOperator):
         material to volume of the cell they fill.
 
         .. versionadded:: 0.14.0
+    gendf_library : openmc.deplete.gendf.GENDFLibrary, optional
+        GENDF library for on-the-fly multigroup cross-section lookup. When
+        provided with ``reaction_rate_mode='direct_with_flux'``, enables
+        automatic isomeric branching calculations using σ×φ weighting.
+        The GENDF library provides multigroup cross-sections, and the
+        ``DirectWithFluxHelper`` provides the tallied flux spectrum.
+        With ``reaction_rate_mode='gendf-flux'`` (where it is required), it
+        additionally provides the group-wise cross sections used to collapse
+        one-group reaction rates. Default is None.
+    gendf_mt4_fallback : bool, optional
+        Whether to compute (n,n') reaction rates by collapsing the tallied
+        flux spectrum with GENDF MT=4 cross sections in the
+        "direct_with_flux" and "flux" reaction rate modes. Most
+        continuous-energy HDF5 libraries carry only the partial inelastic
+        reactions (MT=51-91), so direct (n,n') tallies are silently zero.
+        Requires ``gendf_library``. Has no effect in "gendf-flux" mode,
+        which computes (n,n') natively. Default is False.
+
+        .. versionadded:: 0.15.4
 
     Attributes
     ----------
@@ -208,7 +261,10 @@ class CoupledOperator(OpenMCOperator):
                  normalization_mode="fission-q", fission_q=None,
                  fission_yield_mode="constant", fission_yield_opts=None,
                  reaction_rate_mode="direct", reaction_rate_opts=None,
-                 reduce_chain_level=None):
+                 reduce_chain_level=None,
+                 keep_isomeric_siblings=True,
+                 gendf_library=None,
+                 gendf_mt4_fallback=False):
 
         # check for old call to constructor
         if isinstance(model, openmc.Geometry):
@@ -226,6 +282,8 @@ class CoupledOperator(OpenMCOperator):
                     self._fission_helpers.keys())
         check_value('normalization mode', normalization_mode,
                     ('energy-deposition', 'fission-q', 'source-rate'))
+        check_value('reaction rate mode', reaction_rate_mode,
+                    ('direct', 'direct_with_flux', 'flux', 'gendf-flux'))
         if normalization_mode != "fission-q":
             if fission_q is not None:
                 warn("Fission Q dictionary will not be used")
@@ -255,6 +313,17 @@ class CoupledOperator(OpenMCOperator):
         # Records how many times the operator has been called
         self._n_calls = 0
 
+        # Store GENDF library for isomeric branching support
+        # Used with direct_with_flux mode to enable σ×φ-weighted branching
+        self._gendf_library = gendf_library
+
+        self._gendf_mt4_fallback = _validate_mt4_fallback(
+            gendf_library, reaction_rate_mode, gendf_mt4_fallback)
+
+        # Placeholder for isomeric branching data - set up after super().__init__()
+        self._isomeric_branching = None
+        self._isomeric_helper = None
+
         super().__init__(
             materials=model.materials,
             cross_sections=cross_sections,
@@ -264,7 +333,27 @@ class CoupledOperator(OpenMCOperator):
             diff_volume_method=diff_volume_method,
             fission_q=fission_q,
             helper_kwargs=helper_kwargs,
-            reduce_chain_level=reduce_chain_level)
+            reduce_chain_level=reduce_chain_level,
+            keep_isomeric_siblings=keep_isomeric_siblings)
+
+        # Set up isomeric branching if data exists and mode supports it
+        # Note: _isomeric_helper is initialized to None in _setup_isomeric_branching
+        self._setup_isomeric_branching()
+
+    def _setup_isomeric_branching(self):
+        """Delegates to :func:`openmc.deplete.gendf.operators._setup_coupled_isomeric_branching`."""
+        _setup_coupled_isomeric_branching(self)
+
+    def _calculate_isomeric_branching(self):
+        """Calculate σ×φ-weighted isomeric branching from tallied flux spectra."""
+        if self._isomeric_helper is None:
+            return None
+        if not hasattr(self._rate_helper, 'get_flux_spectrum'):
+            return None
+
+        spectra = [self._rate_helper.get_flux_spectrum(self._mat_index_map[mat])
+                   for mat in self.local_mats]
+        return self._isomeric_helper.compute_for_materials(spectra)
 
     def _differentiate_burnable_mats(self):
         """Assign distribmats for each burnable material"""
@@ -322,20 +411,74 @@ class CoupledOperator(OpenMCOperator):
         fission_yield_opts = helper_kwargs['fission_yield_opts']
 
         # Get classes to assist working with tallies
+        has_isomeric = bool(self.chain.isomeric_branching_targets)
+
         if reaction_rate_mode == "direct":
+            # Isomeric targets in 'direct' mode raise later in
+            # _setup_isomeric_branching (no flux spectrum tallied)
             self._rate_helper = DirectReactionRateHelper(
                 self.reaction_rates.n_nuc, self.reaction_rates.n_react)
+
+        elif reaction_rate_mode == "direct_with_flux":
+            if ((has_isomeric or self._gendf_mt4_fallback)
+                    and self._gendf_library is not None):
+                energy_structure = self._gendf_library.energy_structure
+                energies = GROUP_STRUCTURES[energy_structure]
+                self._rate_helper = DirectWithFluxHelper(
+                    self.reaction_rates.n_nuc,
+                    self.reaction_rates.n_react,
+                    energies,
+                    gendf_library=self._gendf_library,
+                    gendf_mt4_fallback=self._gendf_mt4_fallback
+                )
+            else:
+                # No isomeric data or no GENDF library — fall back to pure direct mode
+                self._rate_helper = DirectReactionRateHelper(
+                    self.reaction_rates.n_nuc, self.reaction_rates.n_react)
+
         elif reaction_rate_mode == "flux":
-            # Ensure energy group boundaries were specified
+            # Ensure energy group boundaries were specified; default to the
+            # GENDF library's group structure when one is available
             if 'energies' not in reaction_rate_opts:
-                raise ValueError(
-                    "Energy group boundaries must be specified in the "
-                    "reaction_rate_opts argument when reaction_rate_mode is"
-                    "set to 'flux'.")
+                if self._gendf_library is not None:
+                    reaction_rate_opts = dict(reaction_rate_opts)
+                    reaction_rate_opts['energies'] = GROUP_STRUCTURES[
+                        self._gendf_library.energy_structure]
+                else:
+                    raise ValueError(
+                        "Energy group boundaries must be specified in the "
+                        "reaction_rate_opts argument when reaction_rate_mode is"
+                        "set to 'flux'.")
+
+            if self._gendf_mt4_fallback:
+                expected = GROUP_STRUCTURES[
+                    self._gendf_library.energy_structure]
+                if not np.array_equal(reaction_rate_opts['energies'], expected):
+                    raise ValueError(
+                        "gendf_mt4_fallback requires the flux tally energy "
+                        "group boundaries to match the GENDF library's "
+                        f"'{self._gendf_library.energy_structure}' group "
+                        "structure. Omit reaction_rate_opts['energies'] to "
+                        "use it automatically.")
+                reaction_rate_opts = dict(reaction_rate_opts)
+                reaction_rate_opts['gendf_library'] = self._gendf_library
+                reaction_rate_opts['gendf_mt4_fallback'] = True
 
             self._rate_helper = FluxCollapseHelper(
                 self.reaction_rates.n_nuc,
                 self.reaction_rates.n_react,
+                **reaction_rate_opts
+            )
+        elif reaction_rate_mode == "gendf-flux":
+            if self._gendf_library is None:
+                raise ValueError(
+                    "The gendf_library argument must be provided when "
+                    "reaction_rate_mode is set to 'gendf-flux'.")
+
+            self._rate_helper = GENDFFluxCollapseHelper(
+                self.reaction_rates.n_nuc,
+                self.reaction_rates.n_react,
+                self._gendf_library,
                 **reaction_rate_opts
             )
         else:
@@ -353,6 +496,31 @@ class CoupledOperator(OpenMCOperator):
         fission_helper = self._fission_helpers[fission_yield_mode]
         self._yield_helper = fission_helper.from_operator(
             self, **fission_yield_opts)
+
+    def _calculate_reaction_rates(self, source_rate):
+        """Calculate reaction rates and update isomeric branching.
+
+        This method extends the parent implementation to update flux-weighted
+        isomeric branching ratios after each transport solve.
+
+        Parameters
+        ----------
+        source_rate : float
+            Power in [W] or source rate in [neutron/sec]
+
+        Returns
+        -------
+        rates : openmc.deplete.ReactionRates
+            Reaction rates for nuclides
+        """
+        # Call parent implementation
+        rates = super()._calculate_reaction_rates(source_rate)
+
+        # Update isomeric branching with current step's flux
+        if self._isomeric_helper is not None:
+            self._isomeric_branching = self._calculate_isomeric_branching()
+
+        return rates
 
     def initial_condition(self):
         """Performs final setup and returns initial condition.
