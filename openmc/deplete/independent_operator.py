@@ -68,12 +68,25 @@ class IndependentOperator(OpenMCOperator):
         ``"normalization_mode" == "fission-q"``.
     reduce_chain_level : int, optional
         Depth of the search when reducing the depletion chain. The default
-        value of ``None`` implies no limit on the depth.
+        value of ``None`` implies no limit on the depth. Cannot be combined
+        with ``reduce_chain_reaction_level`` or ``reduce_chain_decay_level``.
     fission_yield_opts : dict of str to option, optional
         Optional arguments to pass to the
         :class:`openmc.deplete.helpers.FissionYieldHelper` object. Will be
         passed directly on to the helper. Passing a value of None will use the
         defaults for the associated helper.
+    reduce_chain_reaction_level : int, optional
+        Maximum number of reactions on a path when reducing the depletion
+        chain. Cannot be combined with ``reduce_chain_level``. See
+        :meth:`openmc.deplete.Chain.reduce`.
+
+        .. versionadded:: 0.16.1
+    reduce_chain_decay_level : int, optional
+        Maximum number of decays on a path when reducing the depletion chain.
+        Cannot be combined with ``reduce_chain_level``. See
+        :meth:`openmc.deplete.Chain.reduce`.
+
+        .. versionadded:: 0.16.1
 
     Attributes
     ----------
@@ -116,7 +129,9 @@ class IndependentOperator(OpenMCOperator):
                  fission_q=None,
                  prev_results=None,
                  reduce_chain_level=None,
-                 fission_yield_opts=None):
+                 fission_yield_opts=None,
+                 reduce_chain_reaction_level=None,
+                 reduce_chain_decay_level=None):
         # Validate micro-xs parameters
         check_type('materials', materials, Iterable, openmc.Material)
         check_type('micros', micros, Iterable, MicroXS)
@@ -152,7 +167,9 @@ class IndependentOperator(OpenMCOperator):
             prev_results=prev_results,
             fission_q=fission_q,
             helper_kwargs=helper_kwargs,
-            reduce_chain_level=reduce_chain_level)
+            reduce_chain_level=reduce_chain_level,
+            reduce_chain_reaction_level=reduce_chain_reaction_level,
+            reduce_chain_decay_level=reduce_chain_decay_level)
 
     @classmethod
     def from_nuclides(cls, volume, nuclides,
@@ -165,7 +182,9 @@ class IndependentOperator(OpenMCOperator):
                       fission_q=None,
                       prev_results=None,
                       reduce_chain_level=None,
-                      fission_yield_opts=None):
+                      fission_yield_opts=None,
+                      reduce_chain_reaction_level=None,
+                      reduce_chain_decay_level=None):
         """
         Alternate constructor from a dictionary of nuclide concentrations
 
@@ -201,12 +220,26 @@ class IndependentOperator(OpenMCOperator):
             Results from a previous depletion calculation.
         reduce_chain_level : int, optional
             Depth of the search when reducing the depletion chain. The default
-            value of ``None`` implies no limit on the depth.
+            value of ``None`` implies no limit on the depth. Cannot be combined
+            with ``reduce_chain_reaction_level`` or
+            ``reduce_chain_decay_level``.
         fission_yield_opts : dict of str to option, optional
             Optional arguments to pass to the
             :class:`openmc.deplete.helpers.FissionYieldHelper` class. Will be
             passed directly on to the helper. Passing a value of None will use
             the defaults for the associated helper.
+        reduce_chain_reaction_level : int, optional
+            Maximum number of reactions on a path when reducing the depletion
+            chain. Cannot be combined with ``reduce_chain_level``. See
+            :meth:`openmc.deplete.Chain.reduce`.
+
+            .. versionadded:: 0.16.1
+        reduce_chain_decay_level : int, optional
+            Maximum number of decays on a path when reducing the depletion
+            chain. Cannot be combined with ``reduce_chain_level``. See
+            :meth:`openmc.deplete.Chain.reduce`.
+
+            .. versionadded:: 0.16.1
 
         """
         check_type('nuclides', nuclides, dict, str)
@@ -222,7 +255,9 @@ class IndependentOperator(OpenMCOperator):
                    fission_q=fission_q,
                    prev_results=prev_results,
                    reduce_chain_level=reduce_chain_level,
-                   fission_yield_opts=fission_yield_opts)
+                   fission_yield_opts=fission_yield_opts,
+                   reduce_chain_reaction_level=reduce_chain_reaction_level,
+                   reduce_chain_decay_level=reduce_chain_decay_level)
 
     @staticmethod
     def _consolidate_nuclides_to_material(nuclides, nuc_units, volume):

@@ -156,9 +156,22 @@ class CoupledOperator(OpenMCOperator):
         .. versionadded:: 0.12.1
     reduce_chain_level : int, optional
         Depth of the search when reducing the depletion chain. The default
-        value of ``None`` implies no limit on the depth.
+        value of ``None`` implies no limit on the depth. Cannot be combined
+        with ``reduce_chain_reaction_level`` or ``reduce_chain_decay_level``.
 
         .. versionadded:: 0.12
+    reduce_chain_reaction_level : int, optional
+        Maximum number of reactions on a path when reducing the depletion
+        chain. Cannot be combined with ``reduce_chain_level``. See
+        :meth:`openmc.deplete.Chain.reduce`.
+
+        .. versionadded:: 0.16.1
+    reduce_chain_decay_level : int, optional
+        Maximum number of decays on a path when reducing the depletion chain.
+        Cannot be combined with ``reduce_chain_level``. See
+        :meth:`openmc.deplete.Chain.reduce`.
+
+        .. versionadded:: 0.16.1
     diff_volume_method : str
         Specifies how the volumes of the new materials should be found. Default
         is to 'divide equally' which divides the original material volume
@@ -208,7 +221,8 @@ class CoupledOperator(OpenMCOperator):
                  normalization_mode="fission-q", fission_q=None,
                  fission_yield_mode="constant", fission_yield_opts=None,
                  reaction_rate_mode="direct", reaction_rate_opts=None,
-                 reduce_chain_level=None):
+                 reduce_chain_level=None, reduce_chain_reaction_level=None,
+                 reduce_chain_decay_level=None):
 
         # check for old call to constructor
         if isinstance(model, openmc.Geometry):
@@ -264,7 +278,9 @@ class CoupledOperator(OpenMCOperator):
             diff_volume_method=diff_volume_method,
             fission_q=fission_q,
             helper_kwargs=helper_kwargs,
-            reduce_chain_level=reduce_chain_level)
+            reduce_chain_level=reduce_chain_level,
+            reduce_chain_reaction_level=reduce_chain_reaction_level,
+            reduce_chain_decay_level=reduce_chain_decay_level)
 
     def _differentiate_burnable_mats(self):
         """Assign distribmats for each burnable material"""

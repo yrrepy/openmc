@@ -51,7 +51,20 @@ class OpenMCOperator(TransportOperator):
         Keyword arguments for helper classes
     reduce_chain_level : int, optional
         Depth of the search when reducing the depletion chain. The default
-        value of ``None`` implies no limit on the depth.
+        value of ``None`` implies no limit on the depth. Cannot be combined
+        with ``reduce_chain_reaction_level`` or ``reduce_chain_decay_level``.
+    reduce_chain_reaction_level : int, optional
+        Maximum number of reactions on a path when reducing the depletion
+        chain. Cannot be combined with ``reduce_chain_level``. See
+        :meth:`openmc.deplete.Chain.reduce`.
+
+        .. versionadded:: 0.16.1
+    reduce_chain_decay_level : int, optional
+        Maximum number of decays on a path when reducing the depletion chain.
+        Cannot be combined with ``reduce_chain_level``. See
+        :meth:`openmc.deplete.Chain.reduce`.
+
+        .. versionadded:: 0.16.1
 
     diff_volume_method : str
         Specifies how the volumes of the new materials should be found. Default
@@ -103,7 +116,9 @@ class OpenMCOperator(TransportOperator):
             diff_volume_method='divide equally',
             fission_q=None,
             helper_kwargs=None,
-            reduce_chain_level=None):
+            reduce_chain_level=None,
+            reduce_chain_reaction_level=None,
+            reduce_chain_decay_level=None):
 
         # If chain file was not specified, try to get it from global config
         if chain_file is None:
@@ -127,7 +142,9 @@ class OpenMCOperator(TransportOperator):
         self.diff_volume_method = diff_volume_method
 
         # Reduce the chain to only those nuclides present
-        if reduce_chain_level is not None:
+        if (reduce_chain_level is not None
+                or reduce_chain_reaction_level is not None
+                or reduce_chain_decay_level is not None):
             init_nuclides = set()
             for material in self.materials:
                 if not material.depletable:
@@ -135,7 +152,9 @@ class OpenMCOperator(TransportOperator):
                 for name, _dens_percent, _dens_type in material.nuclides:
                     init_nuclides.add(name)
 
-            self.chain = self.chain.reduce(init_nuclides, reduce_chain_level)
+            self.chain = self.chain.reduce(
+                init_nuclides, reduce_chain_level,
+                reduce_chain_reaction_level, reduce_chain_decay_level)
 
         if diff_burnable_mats:
             self._differentiate_burnable_mats()

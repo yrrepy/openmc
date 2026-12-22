@@ -120,3 +120,25 @@ def test_diff_volume_method_divide_equally(model_with_volumes):
     assert all_cells[1].fill.volume == 51
     # mat2 is not depletable
     assert all_cells[2].fill.volume is None
+
+
+@pytest.mark.parametrize("reaction_level, decay_level", [
+    (4, None),
+    (None, 3),
+    (4, 3),
+])
+def test_reduce_chain_split_levels(model, monkeypatch, reaction_level,
+                                   decay_level):
+    """Tests that the separate limits are passed on to Chain.reduce"""
+    calls = []
+
+    def reduce(self, initial_isotopes, level=None, reaction_level=None,
+               decay_level=None):
+        calls.append((level, reaction_level, decay_level))
+        return self
+
+    monkeypatch.setattr(Chain, "reduce", reduce)
+    CoupledOperator(model, CHAIN_PATH,
+                    reduce_chain_reaction_level=reaction_level,
+                    reduce_chain_decay_level=decay_level)
+    assert calls == [(None, reaction_level, decay_level)]
