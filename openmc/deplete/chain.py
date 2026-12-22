@@ -1242,6 +1242,8 @@ class Chain:
         While targets will not be included in the new chain, the
         total destruction rate and decay rate of included isotopes
         will be preserved.
+        However, the fission reaction of an isotope is removed if none of its
+        fission products is kept, for example with ``reaction_level=0``.
 
         Parameters
         ----------
@@ -1299,8 +1301,11 @@ class Chain:
             check_type("decay_level", decay_level, Integral)
             check_greater_than("decay_level", decay_level, 0, equality=True)
 
-        all_isotopes = self._follow(
-            set(initial_isotopes), level, reaction_level, decay_level)
+        if reaction_level < math.inf or decay_level < math.inf:
+            all_isotopes = self._follow_split(
+                set(initial_isotopes), reaction_level, decay_level)
+        else:
+            all_isotopes = self._follow(set(initial_isotopes), level)
 
         # Avoid re-sorting for fission yields
         name_sort = sorted(all_isotopes)
@@ -1342,44 +1347,100 @@ class Chain:
 
         return new_chain
 
-    def _follow(self, isotopes, level, reaction_level, decay_level):
-        """Return all isotopes on a path that satisfies the limits
+    def _follow(self, isotopes, level):
+        """Return all isotopes present up to depth level"""
+        found = isotopes.copy()
+        remaining = set(self.nuclide_dict)
+        if not found.issubset(remaining):
+            raise IndexError(
+                "The following isotopes were not found in the chain: "
+                "{}".format(", ".join(found - remaining)))
 
-        ``level`` limits the total number of steps on a path. Use ``math.inf``
-        for no limit.
-        """
+        if level == 0:
+            return found
+
+        remaining -= found
+
+        depth = 0
+        next_iso = set()
+
+        while depth < level and remaining:
+            # Exhaust all isotopes at this level
+            while isotopes:
+                iso = isotopes.pop()
+                found.add(iso)
+                nuclide = self[iso]
+
+                # Follow all transmutation paths for this nuclide
+                for rxn in nuclide.reactions + nuclide.decay_modes:
+                    if rxn.type == "fission":
+                        continue
+
+                    # Figure out if this reaction produces light nuclides
+                    if rxn.type in REACTIONS:
+                        secondaries = REACTIONS[rxn.type].secondaries
+                    else:
+                        secondaries = []
+
+                    # Only include secondaries if they are present in original chain
+                    secondaries = [x for x in secondaries if x in self]
+
+                    for product in chain([rxn.target], secondaries):
+                        if product is None:
+                            continue
+                        # Skip if we've already come across this isotope
+                        elif (product in next_iso or product in found
+                              or product in isotopes):
+                            continue
+                        next_iso.add(product)
+
+                if nuclide.yield_data is not None:
+                    for product in nuclide.yield_data.products:
+                        if (product in next_iso
+                                or product in found or product in isotopes):
+                            continue
+                        next_iso.add(product)
+
+            if not next_iso:
+                # No additional isotopes to process, nor to update the
+                # current set of discovered isotopes
+                return found
+
+            # Prepare for next dig
+            depth += 1
+            isotopes |= next_iso
+            remaining -= next_iso
+            next_iso.clear()
+
+        # Process isotope that would have started next depth
+        found.update(isotopes)
+
+        return found
+
+    def _follow_split(self, isotopes, reaction_level, decay_level):
+        """Return all isotopes on a path that satisfies both limits"""
         missing = isotopes - set(self.nuclide_dict)
         if missing:
             raise IndexError(
                 "The following isotopes were not found in the chain: "
                 "{}".format(", ".join(missing)))
 
-        # An isotope can be reached with different numbers of reactions and
-        # decays, and each combination allows different continuations. Thus, go
-        # through the number of reactions and keep the fewest decays with which
-        # each isotope has been reached so far. Only isotopes for which this
-        # number decreases are followed again, so the search always ends.
-        max_reactions = min(level, reaction_level)
+        # A "visited" flag is not enough: keep the fewest decays per isotope
         fewest_decays = {}
         reached = dict.fromkeys(isotopes, 0)
         n_reactions = 0
 
         while reached:
-            max_decays = min(decay_level, level - n_reactions)
-            queue = []
-            for iso, n_decays in reached.items():
-                if n_decays <= max_decays:
-                    fewest_decays[iso] = n_decays
-                    heappush(queue, (n_decays, iso))
-
             # Follow decays, starting from the isotopes with the fewest decays
+            fewest_decays.update(reached)
+            queue = sorted((n, iso) for iso, n in reached.items())
             improved = set()
             while queue:
                 n_decays, iso = heappop(queue)
                 if n_decays > fewest_decays[iso]:
                     continue
                 improved.add(iso)
-                if n_decays == max_decays:
+                if n_decays == decay_level:
                     continue
                 for mode in self[iso].decay_modes:
                     if mode.target is None:
@@ -1388,7 +1449,7 @@ class Chain:
                         fewest_decays[mode.target] = n_decays + 1
                         heappush(queue, (n_decays + 1, mode.target))
 
-            if n_reactions == max_reactions:
+            if n_reactions == reaction_level:
                 break
 
             # Follow one reaction
@@ -1402,8 +1463,7 @@ class Chain:
                         continue
                     if rxn.target is not None:
                         products.add(rxn.target)
-                    # Only include light nuclides produced by this reaction if
-                    # they are present in original chain
+                    # Only include secondaries present in original chain
                     if rxn.type in REACTIONS:
                         products.update(
                             x for x in REACTIONS[rxn.type].secondaries
@@ -1413,6 +1473,7 @@ class Chain:
 
                 n_decays = fewest_decays[iso]
                 for product in products:
+                    # Follow again only if this path has fewer decays
                     if n_decays < min(fewest_decays.get(product, math.inf),
                                       reached.get(product, math.inf)):
                         reached[product] = n_decays

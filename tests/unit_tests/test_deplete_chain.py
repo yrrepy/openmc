@@ -5,6 +5,7 @@ from itertools import product
 from math import log
 import os
 from pathlib import Path
+import random
 import warnings
 
 import numpy as np
@@ -746,3 +747,56 @@ def test_reduce_reaction_level_fission(gnd_simple_chain):
     reduced = gnd_simple_chain.reduce(["U235"], reaction_level=0)
     assert set(reduced.nuclide_dict) == {"U235"}
     assert reduced["U235"].yield_data is None
+
+
+def _reachable(decays, reactions, seeds, reaction_level, decay_level):
+    """Search over all states (nuclide, reactions used, decays used)"""
+    # A path without a repeated nuclide has fewer steps than there are nuclides
+    n = len(decays)
+    max_reactions = n if reaction_level is None else reaction_level
+    max_decays = n if decay_level is None else decay_level
+    states = {(seed, 0, 0) for seed in seeds}
+    to_visit = list(states)
+    while to_visit:
+        name, n_rx, n_decay = to_visit.pop()
+        steps = [(target, n_rx + 1, n_decay) for target in reactions[name]]
+        steps += [(target, n_rx, n_decay + 1) for target in decays[name]]
+        for state in steps:
+            if (state not in states and state[0] is not None
+                    and state[1] <= max_reactions and state[2] <= max_decays):
+                states.add(state)
+                to_visit.append(state)
+    return {name for name, _, _ in states}
+
+
+def test_reduce_split_levels_random():
+    # Compare with a brute-force search on random chains. These include cycles,
+    # targets equal to the parent, missing targets, and repeated seeds.
+    rng = random.Random(1)
+    limits = [None, 0, 1, 2, 3]
+    for _ in range(200):
+        names = [f"Xe{a}" for a in range(130, 130 + rng.randint(2, 9))]
+        targets = names + [None]
+        p_decay, p_rx = rng.uniform(0.05, 0.4), rng.uniform(0.05, 0.4)
+        decays = {name: [t for t in targets if rng.random() < p_decay]
+                  for name in names}
+        reactions = {name: [t for t in targets if rng.random() < p_rx]
+                     for name in names}
+
+        chain = Chain()
+        for name in names:
+            nuc = nuclide.Nuclide(name)
+            for target in decays[name]:
+                nuc.add_decay_mode("beta-", target, 1.0)
+            for target in reactions[name]:
+                nuc.add_reaction("(n,gamma)", target, 0.0, 1.0)
+            chain.add_nuclide(nuc)
+
+        seeds = rng.choices(names, k=rng.randint(1, 3))
+        for reaction_level, decay_level in product(limits, limits):
+            reduced = chain.reduce(
+                seeds, reaction_level=reaction_level, decay_level=decay_level)
+            expected = _reachable(
+                decays, reactions, seeds, reaction_level, decay_level)
+            assert set(reduced.nuclide_dict) == expected, (
+                decays, reactions, seeds, reaction_level, decay_level)
