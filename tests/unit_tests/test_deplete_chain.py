@@ -629,3 +629,120 @@ def test_reduce(gnd_simple_chain, endf_chain):
     reduced_chain = endf_chain.reduce(['U235'])
     assert 'H1' in reduced_chain
     assert 'H2' in reduced_chain
+
+
+@pytest.mark.parametrize("seed, reaction_level, decay_level, expected", [
+    ("I135", 0, None, {"I135", "Xe135", "Cs135"}),
+    ("I135", None, 0, {"I135", "Xe136"}),
+    ("I135", 1, 0, {"I135", "Xe136"}),
+    ("I135", 0, 1, {"I135", "Xe135"}),
+    ("I135", 1, 1, {"I135", "Xe135", "Xe136"}),
+    ("I135", 1, None, {"I135", "Xe135", "Xe136", "Cs135"}),
+    ("I135", 0, 0, {"I135"}),
+    ("U235", 0, None, {"U235"}),
+    ("U235", 1, 0, {"U235", "I135", "Xe135", "Xe136", "Cs135", "Gd156",
+                    "Gd157"}),
+    ("Gd156", 0, None, {"Gd156"}),
+    ("Gd156", 1, None, {"Gd156", "Gd157"}),
+])
+def test_reduce_split_levels(gnd_simple_chain, seed, reaction_level,
+                             decay_level, expected):
+    reduced = gnd_simple_chain.reduce(
+        [seed], reaction_level=reaction_level, decay_level=decay_level)
+    assert set(reduced.nuclide_dict) == expected
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"level": 1, "reaction_level": 1},
+    {"level": 1, "decay_level": 1},
+    {"level": 0, "reaction_level": 0},
+])
+def test_reduce_level_conflict(gnd_simple_chain, kwargs):
+    with pytest.raises(ValueError, match="cannot be combined"):
+        gnd_simple_chain.reduce(["I135"], **kwargs)
+
+
+@pytest.mark.parametrize("name", ["reaction_level", "decay_level"])
+@pytest.mark.parametrize("value, error", [
+    (-1, ValueError),
+    (1.0, TypeError),
+    ("1", TypeError),
+])
+def test_reduce_split_levels_invalid(gnd_simple_chain, name, value, error):
+    with pytest.raises(error, match=name):
+        gnd_simple_chain.reduce(["I135"], **{name: value})
+
+
+def _make_chain(decays, reactions):
+    """Make a chain from (parent, type, target) tuples"""
+    nuclides = {}
+    for parent, _, target in decays + reactions:
+        for name in (parent, target):
+            nuclides.setdefault(name, nuclide.Nuclide(name))
+    for parent, mode, target in decays:
+        nuclides[parent].add_decay_mode(mode, target, 1.0)
+    for parent, rx, target in reactions:
+        nuclides[parent].add_reaction(rx, target, 0.0, 1.0)
+
+    chain = Chain()
+    for nuc in nuclides.values():
+        chain.add_nuclide(nuc)
+    return chain
+
+
+@pytest.mark.parametrize("reaction_level, decay_level, expected", [
+    # Fe58 is reached first by the reaction, but only the path with two decays
+    # has a reaction left to reach Fe59
+    (1, 2, {"Co58_m1", "Co58", "Fe58", "Fe59"}),
+    (1, 1, {"Co58_m1", "Co58", "Fe58"}),
+    (0, 2, {"Co58_m1", "Co58", "Fe58"}),
+    (2, 0, {"Co58_m1", "Fe58", "Fe59"}),
+])
+def test_reduce_reaction_level_binds(reaction_level, decay_level, expected):
+    chain = _make_chain(
+        decays=[("Co58_m1", "IT", "Co58"), ("Co58", "ec/beta+", "Fe58")],
+        reactions=[("Co58_m1", "(n,p)", "Fe58"), ("Fe58", "(n,gamma)", "Fe59")]
+    )
+    reduced = chain.reduce(
+        ["Co58_m1"], reaction_level=reaction_level, decay_level=decay_level)
+    assert set(reduced.nuclide_dict) == expected
+
+
+@pytest.mark.parametrize("reaction_level, decay_level, expected", [
+    # Co60 is reached first by the decay, but only the path with two reactions
+    # has a decay left to reach Ni60
+    (2, 1, {"Co60_m1", "Co61", "Co60", "Ni60"}),
+    (1, 1, {"Co60_m1", "Co61", "Co60"}),
+    (2, 0, {"Co60_m1", "Co61", "Co60"}),
+    (0, 2, {"Co60_m1", "Co60", "Ni60"}),
+])
+def test_reduce_decay_level_binds(reaction_level, decay_level, expected):
+    chain = _make_chain(
+        decays=[("Co60_m1", "IT", "Co60"), ("Co60", "beta-", "Ni60")],
+        reactions=[("Co60_m1", "(n,gamma)", "Co61"),
+                   ("Co61", "(n,2n)", "Co60")]
+    )
+    reduced = chain.reduce(
+        ["Co60_m1"], reaction_level=reaction_level, decay_level=decay_level)
+    assert set(reduced.nuclide_dict) == expected
+
+
+@pytest.mark.parametrize("reaction_level, expected", [
+    (0, {"Fe56"}),
+    (1, {"Fe56", "Mn56", "H1"}),
+])
+def test_reduce_reaction_level_secondaries(reaction_level, expected):
+    # H1 from (n,p) is kept because it is in the chain
+    chain = _make_chain(
+        decays=[],
+        reactions=[("Fe56", "(n,p)", "Mn56"), ("H1", "(n,gamma)", "H2")]
+    )
+    reduced = chain.reduce(["Fe56"], reaction_level=reaction_level)
+    assert set(reduced.nuclide_dict) == expected
+
+
+def test_reduce_reaction_level_fission(gnd_simple_chain):
+    # Fission is a reaction step, so no fission products are kept
+    reduced = gnd_simple_chain.reduce(["U235"], reaction_level=0)
+    assert set(reduced.nuclide_dict) == {"U235"}
+    assert reduced["U235"].yield_data is None
